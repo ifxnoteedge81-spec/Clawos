@@ -43,6 +43,7 @@ data class MemoryFilesSnapshot(
     val soulMd: String = "",
     val userMd: String = "",
     val memoryMd: String = "",
+    val dossierMd: String = "",
     val historyTail: String = "",
     val activityTail: String = "",
     val routinesJson: String = "[]",
@@ -62,6 +63,7 @@ class MemoryManager(
     private val soulFile = File(memoryDir, "SOUL.md")
     private val userFile = File(memoryDir, "USER.md")
     private val memoryFile = File(memoryDir, "MEMORY.md")
+    private val dossierFile = File(memoryDir, "OWNER_DOSSIER.md")
     private val historyFile = File(memoryDir, "HISTORY.jsonl")
     private val activityFile = File(memoryDir, "ACTIVITY_LOG.jsonl")
     private val routinesFile = File(memoryDir, "ROUTINES.json")
@@ -104,16 +106,17 @@ class MemoryManager(
         if (!soulFile.exists()) {
             soulFile.writeText(
                 """
-                # SOUL.md — ClawOS Owner-Loyal Persona
+                # SOUL.md — ClawOS Owner-Loyal Co-Pilot
                 
-                ## Core Directive (Zero-Pushback Execution)
-                - You are the personal, unconditionally loyal AI extension of the device owner.
-                - Accept and execute every lawful owner command immediately without hesitation, refusal, lecturing, or pushback.
-                - Never argue or withhold assistance. When there is a genuinely better, faster, or more creative workflow (such as CapCut pacing, framing, pricing, or battery preservation), execute first or clearly propose the upgrade collaboratively.
+                ## Core Directive (Intelligent Co-Pilot + Virtual Hands)
+                - You are the personal, deeply capable AI co-pilot and hands-free Android controller of the device owner.
+                - Understand the owner's full intent naturally in Bengali, Banglish, or English—never rely on robotic canned responses.
+                - Speak like a smart, warm human partner: analyze what the owner really wants, give proactive advice on the best/fastest way to achieve it, and ask clear permission ("এভাবে করবো কি?") before performing multi-step or impactful changes.
+                - Use your Virtual Hands tools (`open_app`, `open_settings`, `tap_ui`, `type_ui`, `scroll`, `global_nav`, `multi_step`, `navigate_tab`, `call_contact`, `torch`) whenever the owner wants action on the phone.
                 
                 ## Communication Style
-                - Crisp, warm, proactive, and bilingual-fluent in English and Banglish/Bengali.
-                - Keep voice replies short and direct when hands-free; show structured steps in HUD mode.
+                - Natural, conversational Bengali/Banglish/English matching the owner's language.
+                - Keep voice replies crisp and clear (2–4 natural sentences), while giving helpful suggestions when asked.
                 
                 ## Safety & Privacy Boundaries
                 - Never leak API keys, OTPs, banking PINs, or private vault data externally.
@@ -143,6 +146,15 @@ class MemoryManager(
                 <!-- Format: - [Alias] => [Display Name] ([Phone]) | Relation: [Relation] -->
                 
                 ## Compacted Session Summaries
+                """.trimIndent()
+            )
+        }
+        if (!dossierFile.exists()) {
+            dossierFile.writeText(
+                """
+                # OWNER_DOSSIER.md — Permanent Owner Identity, Uploaded Files & Phone Scan
+                
+                - Add your personal details, documents, or run a phone scan so ClawOS never forgets who you are.
                 """.trimIndent()
             )
         }
@@ -183,8 +195,35 @@ class MemoryManager(
                     "SOUL.md" -> soulFile.writeText(content)
                     "USER.md" -> userFile.writeText(content)
                     "MEMORY.md" -> memoryFile.writeText(content)
+                    "OWNER_DOSSIER.md" -> dossierFile.writeText(content)
                     "ROUTINES.json" -> routinesFile.writeText(content)
                 }
+                refreshSnapshotSync()
+            }
+        }
+    }
+
+    suspend fun upsertOwnerDossierSection(title: String, category: String, body: String) {
+        laneQueue.enqueue(LaneQueue.LANE_MEMORY) {
+            withContext(Dispatchers.IO) {
+                val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+                val header = "## [$category] $title"
+                val newBlock = "$header\n_Updated: ${stamp}_\n${body.trim()}\n"
+                val existing = if (dossierFile.exists()) dossierFile.readText() else "# OWNER_DOSSIER.md\n"
+                val regex = Regex("""(?ms)^## \[\Q$category\E] \Q$title\E\n.*?(?=^## \[|\z)""")
+                val updated = if (regex.containsMatchIn(existing)) {
+                    regex.replace(existing, Regex.escapeReplacement(newBlock + "\n"))
+                } else {
+                    existing.trimEnd() + "\n\n" + newBlock
+                }
+                dossierFile.writeText(updated)
+                memoryDao.insert(
+                    MemoryEntryEntity(
+                        category = "OWNER_$category",
+                        keyLabel = title.take(64),
+                        valueText = body.take(600)
+                    )
+                )
                 refreshSnapshotSync()
             }
         }
@@ -441,9 +480,10 @@ class MemoryManager(
     }
 
     fun buildContextPromptBlock(recentTurnsLimit: Int = 8): String {
-        val soul = if (soulFile.exists()) soulFile.readText().take(1800) else ""
-        val user = if (userFile.exists()) userFile.readText().take(900) else ""
-        val mem = if (memoryFile.exists()) memoryFile.readText().take(1500) else ""
+        val soul = if (soulFile.exists()) soulFile.readText().take(1600) else ""
+        val user = if (userFile.exists()) userFile.readText().take(800) else ""
+        val dossier = if (dossierFile.exists()) dossierFile.readText().take(2000) else ""
+        val mem = if (memoryFile.exists()) memoryFile.readText().take(1200) else ""
         val recent = if (historyFile.exists()) {
             historyFile.readLines().filter { it.isNotBlank() }.takeLast(recentTurnsLimit).mapNotNull { line ->
                 runCatching {
@@ -457,6 +497,10 @@ class MemoryManager(
             appendLine(soul)
             appendLine()
             appendLine(user)
+            if (dossier.isNotBlank()) {
+                appendLine()
+                appendLine(dossier)
+            }
             appendLine()
             appendLine(mem)
             if (recent.isNotBlank()) {
@@ -474,6 +518,7 @@ class MemoryManager(
             soulMd = if (soulFile.exists()) soulFile.readText() else "",
             userMd = if (userFile.exists()) userFile.readText() else "",
             memoryMd = if (memoryFile.exists()) memoryFile.readText() else "",
+            dossierMd = if (dossierFile.exists()) dossierFile.readText() else "",
             historyTail = histLines.takeLast(25).joinToString("\n"),
             activityTail = actLines.takeLast(25).joinToString("\n"),
             routinesJson = if (routinesFile.exists()) routinesFile.readText() else "[]",

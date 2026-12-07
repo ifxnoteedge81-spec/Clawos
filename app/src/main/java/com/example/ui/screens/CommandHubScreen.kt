@@ -46,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ai.NetworkStatus
+import com.example.ai.PendingActionPlan
 import com.example.core.OwnerVaultProfile
 import com.example.data.TranscriptEntity
 import com.example.memory.ContactMatch
@@ -76,6 +78,7 @@ import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.MonoFontFamily
+import com.example.voice.VoiceEngineState
 
 @Composable
 fun CommandHubScreen(
@@ -84,15 +87,21 @@ fun CommandHubScreen(
     lastActiveRoute: String,
     networkStatus: NetworkStatus,
     health: DeviceHealthSnapshot,
+    voiceState: VoiceEngineState,
     transcripts: List<TranscriptEntity>,
     isExecuting: Boolean,
     statusBanner: String?,
     pendingDisambiguation: PendingDisambiguation?,
+    pendingActionPlan: PendingActionPlan?,
     mobileGuardPrompt: Pair<String, String>?,
     hasAnyApiKey: Boolean,
     onSendCommand: (String, Boolean) -> Unit,
     onCancelCommand: () -> Unit,
     onStartVoiceInput: () -> Unit,
+    onToggleContinuousVoice: (Boolean) -> Unit,
+    onQuickEnrollVoice: () -> Unit,
+    onConfirmActionPlan: () -> Unit,
+    onDismissActionPlan: () -> Unit,
     onConfirmDisambiguation: (ContactMatch, String?) -> Unit,
     onDismissDisambiguation: () -> Unit,
     onDismissMobileGuard: () -> Unit,
@@ -105,7 +114,7 @@ fun CommandHubScreen(
 
     LaunchedEffect(orderedTranscripts.size) {
         if (orderedTranscripts.isNotEmpty()) {
-            val headerItems = if (hasAnyApiKey) 3 else 4
+            val headerItems = if (hasAnyApiKey) 4 else 5
             val lastIdx = headerItems + orderedTranscripts.size - 1
             listState.animateScrollToItem(lastIdx.coerceAtLeast(0))
         }
@@ -319,6 +328,77 @@ fun CommandHubScreen(
                                 label = "${health.compassAzimuthDeg}° ${health.compassCardinal}",
                                 highlight = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val lockReady = voiceState.voiceLockEnabled && voiceState.enrolledSamplesCount > 0
+                        val voiceTint = when {
+                            voiceState.lastVoiceLockPassed == false -> CrimsonError
+                            voiceState.isListeningSpeech || voiceState.isConversationActive -> EmeraldSuccess
+                            lockReady -> CyanPrimary
+                            else -> AmberSecondary
+                        }
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = "Owner voice lock status",
+                            tint = voiceTint
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            val titleText = when {
+                                voiceState.isRecordingVoiceprint -> "Enrolling Owner Voice (Speak 3s)..."
+                                voiceState.isListeningSpeech -> if (voiceState.isConversationActive) "Conversation Loop • Listening..." else "Listening..."
+                                voiceState.isSpeaking -> "Speaking Reply..."
+                                voiceState.voiceLockEnabled && voiceState.enrolledSamplesCount == 0 -> "Voice Lock Uncalibrated"
+                                lockReady -> "Owner Voice Lock ON (${voiceState.enrolledSamplesCount})"
+                                else -> "Voice Lock OFF • Open Mic"
+                            }
+                            Text(
+                                text = titleText,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = voiceTint
+                            )
+                            val confNote = if (voiceState.lastMatchConfidence > 0f) {
+                                "Match ${(voiceState.lastMatchConfidence * 100).toInt()}% • "
+                            } else ""
+                            Text(
+                                text = "$confNote${voiceState.lastStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2
+                            )
+                        }
+                        if (voiceState.enrolledSamplesCount == 0) {
+                            OutlinedButton(
+                                onClick = onQuickEnrollVoice,
+                                enabled = !voiceState.isRecordingVoiceprint,
+                                modifier = Modifier.testTag("quick_enroll_voice_button")
+                            ) {
+                                Text("Enroll 3s")
+                            }
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("Loop", style = MaterialTheme.typography.labelSmall)
+                                Switch(
+                                    checked = voiceState.continuousConversationEnabled,
+                                    onCheckedChange = onToggleContinuousVoice
+                                )
+                            }
                         }
                     }
                 }
@@ -595,6 +675,62 @@ fun CommandHubScreen(
             },
             dismissButton = {
                 TextButton(onClick = onDismissDisambiguation) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (pendingActionPlan != null) {
+        AlertDialog(
+            onDismissRequest = onDismissActionPlan,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Bolt, contentDescription = null, tint = CyanPrimary)
+                    Text("Virtual Hands Permission")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = pendingActionPlan.summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    pendingActionPlan.steps.forEachIndexed { idx, step ->
+                        val detail = listOf(step.action, step.target, step.text, step.direction)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" • ")
+                        Text(
+                            text = "${idx + 1}. $detail",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "Say 'হ্যাঁ / Yes' or tap Execute to proceed.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = EmeraldSuccess
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmActionPlan,
+                    modifier = Modifier.testTag("confirm_action_plan_button")
+                ) {
+                    Text("Execute")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissActionPlan,
+                    modifier = Modifier.testTag("cancel_action_plan_button")
+                ) {
                     Text("Cancel")
                 }
             }

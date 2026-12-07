@@ -37,6 +37,15 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import kotlin.random.Random
 
+data class UiActionStep(
+    val action: String,
+    val target: String = "",
+    val packageName: String = "",
+    val text: String = "",
+    val direction: String = "",
+    val submit: Boolean = false
+)
+
 data class AccessibilityStatus(
     val isServiceConnected: Boolean = false,
     val pocketLockActive: Boolean = false,
@@ -296,7 +305,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 return@launch
             }
 
-            // 1. Primary Zero-Screenshot UI Eye
+            // 1. Primary Zero-Screenshot UI Eye (including clickable parent container lookup)
             if (root != null) {
                 val found = mutableListOf<AccessibilityNodeInfo>()
                 findMatchingNodes(root, found) { node ->
@@ -304,12 +313,13 @@ class AgentAccessibilityService : AccessibilityService() {
                     val desc = node.contentDescription?.toString().orEmpty()
                     txt.contains(targetLabel, ignoreCase = true) || desc.contains(targetLabel, ignoreCase = true)
                 }
-                val target = found.firstOrNull()
+                val target = found.firstOrNull { findClickableAncestor(it) != null } ?: found.firstOrNull()
                 if (target != null) {
                     humanDelay()
+                    val clickableNode = findClickableAncestor(target) ?: target
                     val rect = Rect()
-                    target.getBoundsInScreen(rect)
-                    val clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+                    clickableNode.getBoundsInScreen(rect)
+                    val clicked = clickableNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
                         dispatchHumanTap(rect.centerX().toFloat(), rect.centerY().toFloat())
                     _status.value = _status.value.copy(
                         lastActionNote = if (clicked) "Clicked '$targetLabel' via UI Tree" else "Click failed for '$targetLabel'"
@@ -327,6 +337,109 @@ class AgentAccessibilityService : AccessibilityService() {
                 )
             }
         }
+    }
+
+    private fun findClickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var curr: AccessibilityNodeInfo? = node
+        var hops = 0
+        while (curr != null && hops <= 4) {
+            if (curr.isClickable) return curr
+            curr = curr.parent
+            hops++
+        }
+        return null
+    }
+
+    fun performNavigationAction(actionKey: String): Boolean {
+        val globalId = when (actionKey.trim().lowercase()) {
+            "back" -> GLOBAL_ACTION_BACK
+            "home" -> GLOBAL_ACTION_HOME
+            "recents", "recent", "overview" -> GLOBAL_ACTION_RECENTS
+            "notifications", "notif" -> GLOBAL_ACTION_NOTIFICATIONS
+            "quick_settings", "qs" -> GLOBAL_ACTION_QUICK_SETTINGS
+            "lock", "lock_screen" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_LOCK_SCREEN else return false
+            else -> return false
+        }
+        val ok = performGlobalAction(globalId)
+        _status.value = _status.value.copy(
+            lastActionNote = if (ok) "Global action: $actionKey" else "Global action failed: $actionKey"
+        )
+        return ok
+    }
+
+    fun performScroll(direction: String): Boolean {
+        val dm = resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(300f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(500f)
+        val dir = direction.trim().lowercase()
+
+        val (startX, startY, endX, endY) = when (dir) {
+            "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.78f)
+            "left" -> listOf(w * 0.82f, h * 0.5f, w * 0.18f, h * 0.5f)
+            "right" -> listOf(w * 0.18f, h * 0.5f, w * 0.82f, h * 0.5f)
+            else -> listOf(w * 0.5f, h * 0.76f, w * 0.5f, h * 0.28f) // down = scroll down
+        }
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, Random.nextLong(260L, 420L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val ok = dispatchGesture(gesture, null, null)
+        _status.value = _status.value.copy(lastActionNote = if (ok) "Scrolled $dir" else "Scroll failed")
+        return ok
+    }
+
+    fun typeTextOnActiveScreen(
+        text: String,
+        fieldHint: String? = null,
+        submitAfter: Boolean = false
+    ): Boolean {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return false
+        if (privacyGuard.evaluateScreen(root.packageName?.toString(), root).isBlinded) {
+            _status.value = _status.value.copy(lastActionNote = "Blocked typing by PrivacyGuard.")
+            return false
+        }
+
+        val editableNodes = mutableListOf<AccessibilityNodeInfo>()
+        findMatchingNodes(root, editableNodes) { it.isEditable }
+        if (editableNodes.isEmpty()) return false
+
+        val targetNode = if (!fieldHint.isNullOrBlank()) {
+            editableNodes.firstOrNull { node ->
+                val hint = (node.hintText?.toString().orEmpty() + " " +
+                    node.text?.toString().orEmpty() + " " +
+                    node.contentDescription?.toString().orEmpty())
+                hint.contains(fieldHint, ignoreCase = true)
+            }
+        } else {
+            null
+        } ?: editableNodes.firstOrNull { it.isFocused } ?: editableNodes.first()
+
+        targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        val typed = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (typed && submitAfter) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            } else {
+                val submitMatches = mutableListOf<AccessibilityNodeInfo>()
+                findMatchingNodes(root, submitMatches) { node ->
+                    val lbl = (node.text?.toString().orEmpty() + " " + node.contentDescription?.toString().orEmpty()).lowercase()
+                    (node.isClickable || findClickableAncestor(node) != null) &&
+                        (lbl.contains("search") || lbl.contains("send") || lbl.contains("go"))
+                }
+                submitMatches.firstOrNull()?.let { node ->
+                    (findClickableAncestor(node) ?: node).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+            }
+        }
+        _status.value = _status.value.copy(
+            lastActionNote = if (typed) "Typed '$text' via Virtual Hands" else "Failed to type text"
+        )
+        return typed
     }
 
     fun typeTextHumanLike(node: AccessibilityNodeInfo, text: String) {

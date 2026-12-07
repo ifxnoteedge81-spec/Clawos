@@ -68,11 +68,17 @@ sealed class AgentExecutionResult {
         val tierLabel: String,
         val tokensEstimated: Int,
         val usedOfflineEngine: Boolean = false,
-        val executedIntentSummary: String? = null
+        val executedIntentSummary: String? = null,
+        val navigateToTab: String? = null
     ) : AgentExecutionResult()
 
     data class NeedsDisambiguation(
         val disambiguation: PendingDisambiguation,
+        val promptMessage: String
+    ) : AgentExecutionResult()
+
+    data class NeedsActionConfirmation(
+        val plan: PendingActionPlan,
         val promptMessage: String
     ) : AgentExecutionResult()
 
@@ -118,6 +124,8 @@ class AIRouterManager(
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private var torchEnabled = false
+    val actionEngine = DeviceActionEngine(context)
+    var onScanDeviceIntoMemory: (suspend () -> String)? = null
 
     private val primaryFirebaseModel: GenerativeModel by lazy {
         createFirebaseModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
@@ -233,6 +241,9 @@ class AIRouterManager(
                 is AgentExecutionResult.NeedsDisambiguation -> {
                     memoryManager.recordTurn("assistant", localOutcome.promptMessage, "Contacts Resolver", 0)
                 }
+                is AgentExecutionResult.NeedsActionConfirmation -> {
+                    memoryManager.recordTurn("assistant", localOutcome.promptMessage, "Virtual Hands", 0)
+                }
                 is AgentExecutionResult.BlockedByGuard -> {
                     memoryManager.recordTurn("assistant", localOutcome.reason, "System Guard", 0)
                 }
@@ -308,6 +319,16 @@ class AIRouterManager(
                 appendLine(skillBlock)
             }
             appendLine()
+            appendLine(actionEngine.buildContextSummaryForPrompt())
+            appendLine()
+            appendLine("## Intelligent Conversational Behavior & Virtual Hands Protocol")
+            appendLine("- Respond naturally like an intelligent personal co-pilot in the owner's language (Bengali, Banglish, or English).")
+            appendLine("- Analyze the owner's full request, offer brief proactive advice when a better approach exists, and ask confirmation (`\"confirm_needed\": true`) before executing multi-step or sensitive phone operations.")
+            appendLine("- To control the phone directly, append ONE tag at the very end of your message:")
+            appendLine("<claw_action>{\"action\":\"...\",\"target\":\"...\",\"package\":\"...\",\"text\":\"...\",\"direction\":\"...\",\"submit\":false,\"confirm_needed\":false,\"plan_summary\":\"...\",\"steps\":[...]}</claw_action>")
+            appendLine("- Supported actions: open_app, open_settings (wifi|bluetooth|display|sound|battery|accessibility|apps|location|security|storage|main), tap_ui, type_ui, scroll (up|down|left|right), global_nav (back|home|recents|notifications|quick_settings), dismiss_popups, torch (enabled:true|false), navigate_tab (COMMAND|ORGANS|BROWSER|GUARD|HEALTH|MEMORY|SETTINGS), call_contact, scan_device, open_url, multi_step.")
+            appendLine("- Keep the conversational part before <claw_action> warm, helpful, and natural—never output raw XML instructions to the user.")
+            appendLine()
             appendLine("## Live Device Telemetry")
             appendLine("Battery: ${health.batteryPercent}% (${health.batteryTempC}C, charging=${health.isCharging})")
             appendLine("RAM: ${health.ramUsedMb}/${health.ramTotalMb}MB | Storage Free: ${String.format("%.1f", health.storageFreeGb)}GB")
@@ -319,17 +340,12 @@ class AIRouterManager(
             if (provider.protocol == ProviderProtocol.FIREBASE_AI) {
                 try {
                     val replyText = invokeFirebaseAiText(provider, systemContext, normalized)
-                    val reply = heavyNotice + replyText
-                    val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(reply)
-                    vaultManager.recordTokensUsed(estTokens)
-                    memoryManager.recordTurn("assistant", reply, provider.name, estTokens)
-                    memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
-                    _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
-                    return@enqueue AgentExecutionResult.Success(
-                        replyText = reply,
-                        providerLabel = provider.name,
-                        tierLabel = provider.tier.name,
-                        tokensEstimated = estTokens
+                    return@enqueue finalizeAiReply(
+                        rawReply = replyText,
+                        provider = provider,
+                        systemContext = systemContext,
+                        normalized = normalized,
+                        heavyNotice = heavyNotice
                     )
                 } catch (e: TimeoutCancellationException) {
                     val errMsg = "Firebase AI timed out: ${e.message ?: "deadline exceeded"}"
@@ -362,17 +378,12 @@ class AIRouterManager(
             }
 
             if (attempt.isSuccess) {
-                val reply = heavyNotice + attempt.getOrThrow()
-                val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(reply)
-                vaultManager.recordTokensUsed(estTokens)
-                memoryManager.recordTurn("assistant", reply, provider.name, estTokens)
-                memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
-                _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
-                return@enqueue AgentExecutionResult.Success(
-                    replyText = reply,
-                    providerLabel = provider.name,
-                    tierLabel = provider.tier.name,
-                    tokensEstimated = estTokens
+                return@enqueue finalizeAiReply(
+                    rawReply = attempt.getOrThrow(),
+                    provider = provider,
+                    systemContext = systemContext,
+                    normalized = normalized,
+                    heavyNotice = heavyNotice
                 )
             } else {
                 val errMsg = attempt.exceptionOrNull()?.message ?: "unknown error"
@@ -424,6 +435,95 @@ class AIRouterManager(
         )
     }
 
+    suspend fun executeConfirmedActionPlan(plan: PendingActionPlan): AgentExecutionResult =
+        laneQueue.enqueue(LaneQueue.LANE_GATEWAY) {
+            val summary = actionEngine.executeActionPlan(plan, ::setTorch)
+            val reply = "সম্পন্ন হয়েছে: $summary"
+            memoryManager.recordTurn("assistant", reply, "Virtual Hands", 0)
+            memoryManager.logActivity("VirtualHands", "ConfirmedPlan", summary)
+            AgentExecutionResult.Success(
+                replyText = reply,
+                providerLabel = "Virtual Hands",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true,
+                executedIntentSummary = summary
+            )
+        }
+
+    private suspend fun finalizeAiReply(
+        rawReply: String,
+        provider: AIProviderConfig,
+        systemContext: String,
+        normalized: String,
+        heavyNotice: String
+    ): AgentExecutionResult {
+        val parsed = actionEngine.parseAndHandleAiReply(rawReply, ::setTorch)
+        val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(rawReply)
+        vaultManager.recordTokensUsed(estTokens)
+        _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
+        memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
+
+        if (parsed.pendingConfirmationPlan != null) {
+            val promptMsg = (heavyNotice + parsed.cleanReplyText).trim()
+            memoryManager.recordTurn("assistant", promptMsg, "${provider.name} (Plan)", estTokens)
+            return AgentExecutionResult.NeedsActionConfirmation(
+                plan = parsed.pendingConfirmationPlan,
+                promptMessage = promptMsg
+            )
+        }
+
+        if (!parsed.callTarget.isNullOrBlank()) {
+            val contactOutcome = resolveCallByName(parsed.callTarget)
+            if (contactOutcome is AgentExecutionResult.NeedsDisambiguation) {
+                memoryManager.recordTurn("assistant", contactOutcome.promptMessage, provider.name, estTokens)
+                return contactOutcome
+            }
+            if (contactOutcome is AgentExecutionResult.Success) {
+                val combined = listOf(parsed.cleanReplyText, contactOutcome.replyText)
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
+                memoryManager.recordTurn("assistant", combined, provider.name, estTokens)
+                return contactOutcome.copy(replyText = combined, tokensEstimated = estTokens)
+            }
+        }
+
+        if (parsed.triggerDeviceScan) {
+            val scanMsg = onScanDeviceIntoMemory?.invoke()
+                ?: "Device memory scanner ready in Memory tab."
+            val combined = listOf(parsed.cleanReplyText, scanMsg).filter { it.isNotBlank() }.joinToString("\n\n")
+            memoryManager.recordTurn("assistant", combined, "${provider.name} + Scanner", estTokens)
+            return AgentExecutionResult.Success(
+                replyText = combined,
+                providerLabel = "${provider.name} + Scanner",
+                tierLabel = provider.tier.name,
+                tokensEstimated = estTokens,
+                executedIntentSummary = "Scanned device into Virtual Memory"
+            )
+        }
+
+        val combined = buildString {
+            append(heavyNotice)
+            append(parsed.cleanReplyText)
+            if (!parsed.actionExecutionNote.isNullOrBlank() &&
+                !parsed.cleanReplyText.contains(parsed.actionExecutionNote, ignoreCase = true)
+            ) {
+                if (isNotBlank()) append("\n\n")
+                append("[Action: ${parsed.actionExecutionNote}]")
+            }
+        }.trim()
+
+        memoryManager.recordTurn("assistant", combined, provider.name, estTokens)
+        return AgentExecutionResult.Success(
+            replyText = combined,
+            providerLabel = provider.name,
+            tierLabel = provider.tier.name,
+            tokensEstimated = estTokens,
+            executedIntentSummary = parsed.actionExecutionNote,
+            navigateToTab = parsed.navigateToTab
+        )
+    }
+
     private fun buildOrderedCandidateList(requireVision: Boolean): List<AIProviderConfig> {
         val enabled = vaultManager.providers.value.filter {
             it.enabled &&
@@ -435,8 +535,24 @@ class AIRouterManager(
         return freeTier + paidTier
     }
 
-    private fun tryHandleDeterministicCommand(normalized: String): AgentExecutionResult? {
+    private suspend fun tryHandleDeterministicCommand(normalized: String): AgentExecutionResult? {
         val lower = normalized.lowercase().trim()
+
+        // On-demand Phone Memory Scan
+        if (lower.contains("scan my phone") || lower.contains("scan phone") || lower.contains("scan device") ||
+            normalized.contains("ফোন স্ক্যান") || normalized.contains("তথ্য স্ক্যান") || normalized.contains("স্ক্যান করে সেভ")
+        ) {
+            val scanMsg = onScanDeviceIntoMemory?.invoke()
+                ?: "Phone context scanner is ready in the Memory tab."
+            return AgentExecutionResult.Success(
+                replyText = scanMsg,
+                providerLabel = "Phone Memory Scanner",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true,
+                executedIntentSummary = "Scanned phone into Virtual Memory"
+            )
+        }
 
         // Flashlight ON / OFF (EN + Banglish + Bengali)
         if (lower.contains("flashlight on") || lower.contains("torch on") || lower == "torch" ||
@@ -581,6 +697,101 @@ class AIRouterManager(
             )
         }
 
+        // Quick direct Virtual Hands / App / Settings Launch (only short, direct commands without analytical questions)
+        val isShortDirect = !normalized.contains("?") && !normalized.contains("কীভাবে") &&
+            !normalized.contains("কিভাবে") && !normalized.contains("পরামর্শ") &&
+            normalized.split(Regex("\\s+")).size <= 4
+
+        if (isShortDirect) {
+            val acc = com.example.accessibility.AgentAccessibilityService.instance
+            when {
+                lower in listOf("go back", "back", "ব্যাক", "ব্যাক করো", "পিছনে যাও") -> {
+                    val ok = acc?.performNavigationAction("back") ?: false
+                    return AgentExecutionResult.Success(
+                        replyText = if (ok) "ব্যাক করা হয়েছে।" else "Accessibility চালু করলে ব্যাক বাটন কাজ করবে।",
+                        providerLabel = "Virtual Hands",
+                        tierLabel = "LOCAL",
+                        tokensEstimated = 0,
+                        usedOfflineEngine = true
+                    )
+                }
+                lower in listOf("go home", "home", "হোম", "হোমে যাও") -> {
+                    val ok = acc?.performNavigationAction("home") ?: false
+                    return AgentExecutionResult.Success(
+                        replyText = if (ok) "হোম স্ক্রিনে যাওয়া হয়েছে।" else "Accessibility চালু করলে হোম নেভিগেশন কাজ করবে।",
+                        providerLabel = "Virtual Hands",
+                        tierLabel = "LOCAL",
+                        tokensEstimated = 0,
+                        usedOfflineEngine = true
+                    )
+                }
+                lower in listOf("scroll down", "নিচে স্ক্রল", "নিচে নামো") -> {
+                    val ok = acc?.performScroll("down") ?: false
+                    return AgentExecutionResult.Success(
+                        replyText = if (ok) "নিচে স্ক্রল করা হয়েছে।" else "স্ক্রল করতে Accessibility চালু করুন।",
+                        providerLabel = "Virtual Hands",
+                        tierLabel = "LOCAL",
+                        tokensEstimated = 0,
+                        usedOfflineEngine = true
+                    )
+                }
+                lower in listOf("scroll up", "উপরে স্ক্রল", "উপরে উঠো") -> {
+                    val ok = acc?.performScroll("up") ?: false
+                    return AgentExecutionResult.Success(
+                        replyText = if (ok) "উপরে স্ক্রল করা হয়েছে।" else "স্ক্রল করতে Accessibility চালু করুন।",
+                        providerLabel = "Virtual Hands",
+                        tierLabel = "LOCAL",
+                        tokensEstimated = 0,
+                        usedOfflineEngine = true
+                    )
+                }
+                lower in listOf("open settings", "settings", "সেটিংস খোলো", "সেটিংস ওপেন করো") -> {
+                    val (_, note) = actionEngine.openSystemSettings("main")
+                    return AgentExecutionResult.Success(
+                        replyText = "সেটিংস খোলা হয়েছে।",
+                        providerLabel = "Settings Launcher",
+                        tierLabel = "LOCAL",
+                        tokensEstimated = 0,
+                        usedOfflineEngine = true,
+                        executedIntentSummary = note
+                    )
+                }
+                lower.startsWith("open ") || lower.startsWith("launch ") ||
+                    normalized.endsWith(" খোলো") || normalized.endsWith(" ওপেন করো") ||
+                    normalized.startsWith("খোলো ") -> {
+                    val appTarget = normalized
+                        .removePrefix("open ").removePrefix("Open ")
+                        .removePrefix("launch ").removePrefix("Launch ")
+                        .removePrefix("খোলো ")
+                        .removeSuffix(" খোলো").removeSuffix(" ওপেন করো")
+                        .trim()
+                    if (appTarget.isNotBlank()) {
+                        if (appTarget.contains("setting", ignoreCase = true) || appTarget.contains("সেটিংস")) {
+                            val (_, note) = actionEngine.openSystemSettings(appTarget)
+                            return AgentExecutionResult.Success(
+                                replyText = note,
+                                providerLabel = "Settings Launcher",
+                                tierLabel = "LOCAL",
+                                tokensEstimated = 0,
+                                usedOfflineEngine = true
+                            )
+                        }
+                        val (ok, note) = actionEngine.openApp(appTarget)
+                        if (ok) {
+                            return AgentExecutionResult.Success(
+                                replyText = "$appTarget খোলা হয়েছে, বস।",
+                                providerLabel = "App Launcher",
+                                tierLabel = "LOCAL",
+                                tokensEstimated = 0,
+                                usedOfflineEngine = true,
+                                executedIntentSummary = note
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Smart Call + Contact Disambiguation + Permanent Relation Learning
         val callTarget = when {
             lower.startsWith("call ") -> normalized.substringAfter(" ").trim()
@@ -589,61 +800,62 @@ class AIRouterManager(
             else -> ""
         }
         if (callTarget.isNotEmpty()) {
-            val target = callTarget
-            if (target.isNotEmpty()) {
-                val learned = memoryManager.lookupLearnedRelation(target)
-                if (learned != null) {
-                    val launched = launchPhoneCallOrDialer(learned.phoneNumber)
-                    return AgentExecutionResult.Success(
-                        replyText = "${if (launched) "Calling" else "Dialing"} ${learned.displayName} (${learned.phoneNumber}) from learned relation in MEMORY.md.",
-                        providerLabel = "MEMORY.md + Dialer",
-                        tierLabel = "LOCAL",
-                        tokensEstimated = 0,
-                        usedOfflineEngine = true,
-                        executedIntentSummary = "Call ${learned.displayName}"
-                    )
-                }
-
-                val candidates = memoryManager.searchDeviceContacts(target)
-                return when {
-                    candidates.size > 1 -> {
-                        val pending = PendingDisambiguation(
-                            queryTerm = target,
-                            actionVerb = "Call",
-                            candidates = candidates
-                        )
-                        AgentExecutionResult.NeedsDisambiguation(
-                            disambiguation = pending,
-                            promptMessage = "Boss, I found ${candidates.size} contacts matching '$target'. Which one should I call?"
-                        )
-                    }
-                    candidates.size == 1 -> {
-                        val single = candidates.first()
-                        val pending = PendingDisambiguation(
-                            queryTerm = target,
-                            actionVerb = "Call",
-                            candidates = candidates,
-                            awaitingRelationConfirmation = single
-                        )
-                        AgentExecutionResult.NeedsDisambiguation(
-                            disambiguation = pending,
-                            promptMessage = "Found ${single.displayName} (${single.phoneNumber}). Confirm call & optionally save permanent relation in MEMORY.md."
-                        )
-                    }
-                    else -> {
-                        AgentExecutionResult.Success(
-                            replyText = "No contact matching '$target' found (ensure Contacts permission is granted in Health tab).",
-                            providerLabel = "Contacts Resolver",
-                            tierLabel = "LOCAL",
-                            tokensEstimated = 0,
-                            usedOfflineEngine = true
-                        )
-                    }
-                }
-            }
+            return resolveCallByName(callTarget)
         }
 
         return null
+    }
+
+    private fun resolveCallByName(target: String): AgentExecutionResult {
+        val learned = memoryManager.lookupLearnedRelation(target)
+        if (learned != null) {
+            val launched = launchPhoneCallOrDialer(learned.phoneNumber)
+            return AgentExecutionResult.Success(
+                replyText = "${if (launched) "Calling" else "Dialing"} ${learned.displayName} (${learned.phoneNumber}) from learned relation in MEMORY.md.",
+                providerLabel = "MEMORY.md + Dialer",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true,
+                executedIntentSummary = "Call ${learned.displayName}"
+            )
+        }
+
+        val candidates = memoryManager.searchDeviceContacts(target)
+        return when {
+            candidates.size > 1 -> {
+                val pending = PendingDisambiguation(
+                    queryTerm = target,
+                    actionVerb = "Call",
+                    candidates = candidates
+                )
+                AgentExecutionResult.NeedsDisambiguation(
+                    disambiguation = pending,
+                    promptMessage = "Boss, I found ${candidates.size} contacts matching '$target'. Which one should I call?"
+                )
+            }
+            candidates.size == 1 -> {
+                val single = candidates.first()
+                val pending = PendingDisambiguation(
+                    queryTerm = target,
+                    actionVerb = "Call",
+                    candidates = candidates,
+                    awaitingRelationConfirmation = single
+                )
+                AgentExecutionResult.NeedsDisambiguation(
+                    disambiguation = pending,
+                    promptMessage = "Found ${single.displayName} (${single.phoneNumber}). Confirm call & optionally save permanent relation in MEMORY.md."
+                )
+            }
+            else -> {
+                AgentExecutionResult.Success(
+                    replyText = "No contact matching '$target' found (ensure Contacts permission is granted in Health tab).",
+                    providerLabel = "Contacts Resolver",
+                    tierLabel = "LOCAL",
+                    tokensEstimated = 0,
+                    usedOfflineEngine = true
+                )
+            }
+        }
     }
 
     private fun buildOfflineFallbackReply(normalized: String): String {

@@ -30,27 +30,58 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
 import com.example.memory.MemoryFilesSnapshot
+import com.example.memory.OwnerIdentityTile
 import com.example.skills.SkillPlaybook
 import com.example.ui.theme.AmberSecondary
 import com.example.ui.theme.CyanPrimary
+import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.MonoFontFamily
 
 @Composable
 fun MemorySkillsScreen(
     snapshot: MemoryFilesSnapshot,
     skills: List<SkillPlaybook>,
+    identityTiles: List<OwnerIdentityTile>,
+    identityBusy: Boolean,
+    identityStatus: String,
+    voiceSamplesCount: Int,
+    faceSamplesCount: Int,
+    onPickVoiceAudioFile: () -> Unit,
+    onPickFaceEnrollPhoto: () -> Unit,
+    onPickPersonalDocumentFile: (String?) -> Unit,
+    onAddManualIdentityTile: (String, String, String) -> Unit,
+    onDeleteIdentityTile: (String) -> Unit,
+    onScanPhoneIntoMemory: () -> Unit,
     onSaveMarkdown: (String, String) -> Unit,
     onCompactHistory: () -> Unit,
     onSaveSkill: (String, String) -> Unit,
     onTriggerExportBackup: (String) -> Unit,
     onTriggerImportBackup: (String) -> Unit
 ) {
-    val fileTabs = listOf("SOUL.md", "USER.md", "MEMORY.md", "ROUTINES.json", "HISTORY.jsonl", "ACTIVITY_LOG.jsonl")
-    var selectedFile by remember { mutableStateOf("SOUL.md") }
+    val fileTabs = listOf("OWNER_DOSSIER.md", "USER.md", "MEMORY.md", "SOUL.md", "ROUTINES.json", "HISTORY.jsonl", "ACTIVITY_LOG.jsonl")
+    var selectedFile by remember { mutableStateOf("OWNER_DOSSIER.md") }
     var editorText by remember(selectedFile, snapshot) {
         mutableStateOf(
             when (selectedFile) {
+                "OWNER_DOSSIER.md" -> snapshot.dossierMd
                 "SOUL.md" -> snapshot.soulMd
                 "USER.md" -> snapshot.userMd
                 "MEMORY.md" -> snapshot.memoryMd
@@ -65,6 +96,10 @@ fun MemorySkillsScreen(
     var skillDraftText by remember { mutableStateOf("") }
     var showBackupDialog by remember { mutableStateOf<Boolean?>(null) }
     var backupPassphrase by remember { mutableStateOf("") }
+    var showAddTileDialog by remember { mutableStateOf(false) }
+    var newTileTitle by remember { mutableStateOf("") }
+    var newTileCategory by remember { mutableStateOf("BIO") }
+    var newTileBody by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier
@@ -84,6 +119,178 @@ fun MemorySkillsScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Owner Identity Vault & Phone Scanner",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = CyanPrimary
+                            )
+                            Text(
+                                text = "Voice: $voiceSamplesCount • Face: $faceSamplesCount • Tiles: ${identityTiles.size}",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldSuccess
+                            )
+                        }
+                        if (identityBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    Text(
+                        text = identityStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onPickVoiceAudioFile,
+                            enabled = !identityBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mem_upload_voice_button")
+                        ) {
+                            Icon(Icons.Default.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Voice (10-15m)")
+                        }
+                        Button(
+                            onClick = onPickFaceEnrollPhoto,
+                            enabled = !identityBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mem_upload_photo_button")
+                        ) {
+                            Icon(Icons.Default.Face, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("My Photo")
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onPickPersonalDocumentFile(null) },
+                            enabled = !identityBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mem_upload_doc_button")
+                        ) {
+                            Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Upload File/PDF")
+                        }
+                        OutlinedButton(
+                            onClick = onScanPhoneIntoMemory,
+                            enabled = !identityBusy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("mem_scan_phone_button")
+                        ) {
+                            Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Scan Phone")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { showAddTileDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("add_custom_tile_button")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add Personal Detail Tile (Bio / Work / Family / Notes)")
+                    }
+                }
+            }
+        }
+
+        if (identityTiles.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Saved Identity Tiles (${identityTiles.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = AmberSecondary
+                )
+            }
+            items(identityTiles, key = { it.id }) { tile ->
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = MaterialTheme.shapes.small
+                                ) {
+                                    Text(
+                                        text = tile.category,
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CyanPrimary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Text(
+                                    text = tile.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            IconButton(onClick = { onDeleteIdentityTile(tile.id) }) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete tile")
+                            }
+                        }
+                        Text(
+                            text = tile.summary.take(360),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Text(
+                            text = "Source: ${tile.sourceLabel}",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
         }
 
         item {
@@ -138,7 +345,7 @@ fun MemorySkillsScreen(
         }
 
         item {
-            val isEditable = selectedFile in listOf("SOUL.md", "USER.md", "MEMORY.md", "ROUTINES.json")
+            val isEditable = selectedFile in listOf("OWNER_DOSSIER.md", "SOUL.md", "USER.md", "MEMORY.md", "ROUTINES.json")
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -290,6 +497,73 @@ fun MemorySkillsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showBackupDialog = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showAddTileDialog) {
+        val cats = listOf("BIO", "WORK", "FAMILY", "ROUTINE", "PREFERENCE")
+        AlertDialog(
+            onDismissRequest = { showAddTileDialog = false },
+            title = { Text("Add Personal Detail Tile") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        cats.take(3).forEach { cat ->
+                            FilterChip(
+                                selected = newTileCategory == cat,
+                                onClick = { newTileCategory = cat },
+                                label = { Text(cat) }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        cats.drop(3).forEach { cat ->
+                            FilterChip(
+                                selected = newTileCategory == cat,
+                                onClick = { newTileCategory = cat },
+                                label = { Text(cat) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = newTileTitle,
+                        onValueChange = { newTileTitle = it },
+                        label = { Text("Tile Title (e.g. My Identity & Work)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newTileBody,
+                        onValueChange = { newTileBody = it },
+                        label = { Text("Details you want ClawOS to always remember") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newTileBody.isNotBlank(),
+                    onClick = {
+                        onAddManualIdentityTile(
+                            newTileTitle.ifBlank { "Owner $newTileCategory" },
+                            newTileCategory,
+                            newTileBody
+                        )
+                        newTileTitle = ""
+                        newTileBody = ""
+                        showAddTileDialog = false
+                    }
+                ) {
+                    Text("Save Tile")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddTileDialog = false }) {
                     Text("Cancel")
                 }
             }

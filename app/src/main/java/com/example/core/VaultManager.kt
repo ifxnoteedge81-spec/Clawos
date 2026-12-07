@@ -400,6 +400,31 @@ class VaultManager(private val context: Context) {
         prefs.edit().putString("owner_face_embedding_json", json).apply()
     }
 
+    fun getFaceEmbeddingsJson(): String {
+        val multi = prefs.getString("owner_face_embeddings_json", "").orEmpty()
+        if (multi.isNotBlank()) return multi
+        val single = getFaceEmbeddingJson()
+        return if (single.isNotBlank()) "[$single]" else "[]"
+    }
+
+    fun saveFaceEmbeddingsJson(json: String) {
+        prefs.edit().putString("owner_face_embeddings_json", json).apply()
+    }
+
+    fun getOwnerAvatarPath(): String =
+        prefs.getString("owner_avatar_path", "").orEmpty()
+
+    fun saveOwnerAvatarPath(path: String) {
+        prefs.edit().putString("owner_avatar_path", path).apply()
+    }
+
+    fun getPersonalTilesJson(): String =
+        prefs.getString("owner_personal_tiles_json", "[]").orEmpty().ifBlank { "[]" }
+
+    fun savePersonalTilesJson(json: String) {
+        prefs.edit().putString("owner_personal_tiles_json", json).apply()
+    }
+
     fun getOrCreateHmacSecret(): String {
         val existing = prefs.getString("antitheft_hmac_secret", "").orEmpty()
         if (existing.isNotBlank()) return existing
@@ -458,6 +483,21 @@ class VaultManager(private val context: Context) {
     fun isHandsFreeWakeEnabled(): Boolean = prefs.getBoolean("hands_free_wake_enabled", true)
     fun setHandsFreeWakeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("hands_free_wake_enabled", enabled).apply()
+    }
+
+    fun isVoiceLockEnabled(): Boolean = prefs.getBoolean("owner_voice_lock_enabled", true)
+    fun setVoiceLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("owner_voice_lock_enabled", enabled).apply()
+    }
+
+    fun isContinuousVoiceChatEnabled(): Boolean = prefs.getBoolean("continuous_voice_chat_enabled", true)
+    fun setContinuousVoiceChatEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("continuous_voice_chat_enabled", enabled).apply()
+    }
+
+    fun getVoiceprintSchemaVersion(): Int = prefs.getInt("voiceprint_schema_version", 1)
+    fun setVoiceprintSchemaVersion(version: Int) {
+        prefs.edit().putInt("voiceprint_schema_version", version).apply()
     }
 
     fun getWakeWordsCsv(): String = prefs.getString(

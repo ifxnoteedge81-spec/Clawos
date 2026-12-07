@@ -1,9 +1,11 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.Settings
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +47,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -59,6 +63,7 @@ import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.MonoFontFamily
 import com.example.vision.CameraVisionState
 import com.example.voice.VoiceEngineState
+import java.io.File
 
 @Composable
 fun OrgansScreen(
@@ -67,10 +72,12 @@ fun OrgansScreen(
     cameraState: CameraVisionState,
     health: DeviceHealthSnapshot,
     onEnrollVoice: (String) -> Unit,
+    onPickVoiceAudioFile: () -> Unit,
     onVerifyVoice: () -> Unit,
     onClearVoiceprints: () -> Unit,
     onToggleVoiceLock: (Boolean) -> Unit,
     onToggleHandsFreeWake: (Boolean) -> Unit,
+    onToggleContinuousVoice: (Boolean) -> Unit,
     onStartListening: (String) -> Unit,
     onStopVoice: () -> Unit,
     onConnectGeminiLive: () -> Unit,
@@ -81,7 +88,11 @@ fun OrgansScreen(
     onClickElement: (String) -> Unit,
     onOpenPlayStoreApp: (String) -> Unit,
     onBindCamera: (androidx.lifecycle.LifecycleOwner, PreviewView, Boolean) -> Unit,
+    onOpenCameraRequested: () -> Boolean,
     onEnrollFace: () -> Unit,
+    onPickFaceEnrollPhoto: () -> Unit,
+    onPickFaceVerifyPhoto: () -> Unit,
+    onClearFaces: () -> Unit,
     onVerifyFaceUnlock: () -> Unit,
     onTakeSelfieCountdown: () -> Unit,
     onPickVideoAnalyze: () -> Unit,
@@ -135,7 +146,7 @@ fun OrgansScreen(
                     Text(
                         text = "Audio: ${if (voiceState.bluetoothScoConnected) "Bluetooth" else "Phone Mic & Speaker"} | " +
                             "Wake: ${if (voiceState.isWakeMonitorActive) "ACTIVE" else if (voiceState.handsFreeWakeEnabled) "Standby" else "OFF"} | " +
-                            "Samples: ${voiceState.enrolledSamplesCount}",
+                            "Samples: ${voiceState.enrolledSamplesCount} | Match: ${(voiceState.lastMatchConfidence * 100).toInt()}%",
                         fontFamily = MonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (voiceState.isWakeMonitorActive) EmeraldSuccess else CyanPrimary
@@ -168,6 +179,24 @@ fun OrgansScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Continuous Hands-Free Conversation")
+                            Text(
+                                text = "Auto re-listens after replying so you never tap Mic twice",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = voiceState.continuousConversationEnabled,
+                            onCheckedChange = onToggleContinuousVoice
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text("Enforce 100% Owner Voice Lock")
                         Switch(
                             checked = voiceState.voiceLockEnabled,
@@ -182,7 +211,7 @@ fun OrgansScreen(
                                 .weight(1f)
                                 .testTag("enroll_voice_button")
                         ) {
-                            Text("Enroll Voice")
+                            Text("Enroll 3s")
                         }
                         OutlinedButton(
                             onClick = onVerifyVoice,
@@ -196,6 +225,15 @@ fun OrgansScreen(
                         OutlinedButton(onClick = onClearVoiceprints) {
                             Text("Reset")
                         }
+                    }
+                    OutlinedButton(
+                        onClick = onPickVoiceAudioFile,
+                        enabled = !voiceState.isRecordingVoiceprint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("upload_voice_audio_button")
+                    ) {
+                        Text("Upload Voice Audio File (up to 15 min .mp3/.m4a/.wav)")
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
@@ -388,12 +426,65 @@ fun OrgansScreen(
                         Icon(Icons.Default.CameraAlt, contentDescription = null, tint = CyanPrimary)
                         Text("CameraX, ML Kit Face & Media3", style = MaterialTheme.typography.titleMedium)
                     }
-                    Text(
-                        text = "Owner Face: ${if (cameraState.ownerFaceEnrolled) "Enrolled" else "Not Enrolled"} | " +
-                            if (health.pauseHeavyMediaTasks) "PAUSED (<15% Battery)" else cameraState.lastStatus,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (health.pauseHeavyMediaTasks) CrimsonError else MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val avatarBmp = remember(cameraState.ownerAvatarPath) {
+                            val p = cameraState.ownerAvatarPath
+                            if (p.isNotBlank() && File(p).exists()) {
+                                runCatching { BitmapFactory.decodeFile(p)?.asImageBitmap() }.getOrNull()
+                            } else null
+                        }
+                        if (avatarBmp != null) {
+                            Image(
+                                bitmap = avatarBmp,
+                                contentDescription = "Enrolled Owner Photo",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(1.dp, CyanPrimary, RoundedCornerShape(10.dp))
+                                    .width(56.dp)
+                                    .height(56.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Owner Face: ${if (cameraState.ownerFaceEnrolled) "Enrolled (${cameraState.enrolledFacesCount} samples)" else "Not Enrolled"}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (cameraState.ownerFaceEnrolled) EmeraldSuccess else AmberSecondary
+                            )
+                            Text(
+                                text = if (health.pauseHeavyMediaTasks) "PAUSED (<15% Battery)" else cameraState.lastStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (health.pauseHeavyMediaTasks) CrimsonError else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = onPickFaceEnrollPhoto,
+                            enabled = !cameraState.isProcessingMedia,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("upload_owner_photo_button")
+                        ) {
+                            Text("Upload Owner Photo")
+                        }
+                        OutlinedButton(
+                            onClick = onPickFaceVerifyPhoto,
+                            enabled = !cameraState.isProcessingMedia && cameraState.ownerFaceEnrolled,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Test Photo")
+                        }
+                        if (cameraState.ownerFaceEnrolled) {
+                            OutlinedButton(onClick = onClearFaces) {
+                                Text("Clear")
+                            }
+                        }
+                    }
                     if (cameraState.selfieCountdown != null) {
                         Text(
                             text = "Selfie in ${cameraState.selfieCountdown}...",
@@ -403,7 +494,13 @@ fun OrgansScreen(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { showCameraPreview = !showCameraPreview },
+                            onClick = {
+                                if (showCameraPreview) {
+                                    showCameraPreview = false
+                                } else if (onOpenCameraRequested()) {
+                                    showCameraPreview = true
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("toggle_camerax_button")

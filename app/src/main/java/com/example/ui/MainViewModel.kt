@@ -16,6 +16,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
 import com.example.ai.AgentExecutionResult
 import com.example.ai.NetworkStatus
+import com.example.ai.PendingActionPlan
 import com.example.core.AIProviderConfig
 import com.example.core.CrashRecord
 import com.example.core.OwnerVaultProfile
@@ -25,6 +26,7 @@ import com.example.data.ActivityLogEntity
 import com.example.data.TranscriptEntity
 import com.example.memory.ContactMatch
 import com.example.memory.MemoryFilesSnapshot
+import com.example.memory.OwnerIdentityTile
 import com.example.memory.PendingDisambiguation
 import android.webkit.WebView
 import androidx.camera.view.PreviewView
@@ -82,6 +84,9 @@ class MainViewModel(
     val health: StateFlow<DeviceHealthSnapshot> = container.sensorHealthManager.health
     val memorySnapshot: StateFlow<MemoryFilesSnapshot> = container.memoryManager.snapshot
     val skills: StateFlow<List<SkillPlaybook>> = container.skillManager.skills
+    val identityTiles: StateFlow<List<OwnerIdentityTile>> = container.ownerIdentityEngine.tiles
+    val identityBusy: StateFlow<Boolean> = container.ownerIdentityEngine.isBusy
+    val identityStatus: StateFlow<String> = container.ownerIdentityEngine.lastStatus
     val otaStatus: StateFlow<OtaStatus> = container.updateManager.status
     val crashes: StateFlow<List<CrashRecord>> = container.crashCatcher.crashes
     val voiceState: StateFlow<VoiceEngineState> = container.voiceEngine.state
@@ -110,6 +115,12 @@ class MainViewModel(
     private val _pendingDisambiguation = MutableStateFlow<PendingDisambiguation?>(null)
     val pendingDisambiguation: StateFlow<PendingDisambiguation?> = _pendingDisambiguation.asStateFlow()
 
+    private val _pendingActionPlan = MutableStateFlow<PendingActionPlan?>(null)
+    val pendingActionPlan: StateFlow<PendingActionPlan?> = _pendingActionPlan.asStateFlow()
+
+    private val _requestedTab = MutableStateFlow<String?>(null)
+    val requestedTab: StateFlow<String?> = _requestedTab.asStateFlow()
+
     private val _mobileGuardPrompt = MutableStateFlow<Pair<String, String>?>(null)
     val mobileGuardPrompt: StateFlow<Pair<String, String>?> = _mobileGuardPrompt.asStateFlow()
 
@@ -127,8 +138,8 @@ class MainViewModel(
 
     init {
         refreshSystemAndPermissions()
-        container.voiceEngine.setOnRecognizedCommandListener { spoken ->
-            handleSpokenCommand(spoken)
+        container.voiceEngine.setOnRecognizedCommandListener { spoken, isContinuousVoice ->
+            handleSpokenCommand(spoken, isContinuousVoice)
         }
     }
 
@@ -248,6 +259,9 @@ class MainViewModel(
         return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun hasMicPermission(): Boolean = hasRuntime(Manifest.permission.RECORD_AUDIO)
+    fun hasCameraPermission(): Boolean = hasRuntime(Manifest.permission.CAMERA)
+
     fun sendCommand(text: String, requireVision: Boolean = false, bypassMobileGuard: Boolean = false) {
         if (text.isBlank() || _isExecuting.value) return
         activeCommandJob = viewModelScope.launch {
@@ -262,9 +276,16 @@ class MainViewModel(
                 )) {
                     is AgentExecutionResult.Success -> {
                         _mobileGuardPrompt.value = null
+                        if (!result.navigateToTab.isNullOrBlank()) {
+                            _requestedTab.value = result.navigateToTab
+                        }
                     }
                     is AgentExecutionResult.NeedsDisambiguation -> {
                         _pendingDisambiguation.value = result.disambiguation
+                        _statusBanner.value = result.promptMessage
+                    }
+                    is AgentExecutionResult.NeedsActionConfirmation -> {
+                        _pendingActionPlan.value = result.plan
                         _statusBanner.value = result.promptMessage
                     }
                     is AgentExecutionResult.BlockedByGuard -> {
@@ -317,6 +338,37 @@ class MainViewModel(
 
     fun dismissDisambiguation() {
         _pendingDisambiguation.value = null
+    }
+
+    fun confirmPendingActionPlan(speakResult: Boolean = false) {
+        val plan = _pendingActionPlan.value ?: return
+        _pendingActionPlan.value = null
+        viewModelScope.launch {
+            _isExecuting.value = true
+            try {
+                val res = container.aiRouterManager.executeConfirmedActionPlan(plan)
+                if (res is AgentExecutionResult.Success) {
+                    _statusBanner.value = res.replyText
+                    if (speakResult) {
+                        container.voiceEngine.speak(res.replyText.take(220), autoListenAfterSpeak = true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _statusBanner.value = e.localizedMessage ?: "Action plan execution failed."
+            } finally {
+                _isExecuting.value = false
+            }
+        }
+    }
+
+    fun dismissPendingActionPlan() {
+        _pendingActionPlan.value = null
+    }
+
+    fun consumeRequestedTab() {
+        _requestedTab.value = null
     }
 
     fun dismissMobileGuardPrompt() {
@@ -480,8 +532,8 @@ class MainViewModel(
     fun clearCrashes() = container.crashCatcher.clearAllCrashes()
 
     // Phase 2 & 3 Organ Actions
-    private fun handleSpokenCommand(spoken: String) {
-        val lower = spoken.lowercase()
+    private fun handleSpokenCommand(spoken: String, isContinuousVoice: Boolean) {
+        val lower = spoken.lowercase().trim()
         val activeCall = container.callOrchestrator.state.value.activeIncomingCall
         if (activeCall != null) {
             when {
@@ -495,10 +547,28 @@ class MainViewModel(
                 }
             }
         }
+
+        if (_pendingActionPlan.value != null) {
+            when {
+                lower in listOf("yes", "ok", "okay", "sure", "confirm", "execute", "go ahead", "do it") ||
+                    spoken.contains("হ্যাঁ") || spoken.contains("ঠিক আছে") || spoken.contains("করো") ||
+                    spoken.contains("করুন") || spoken.contains("চালাও") || spoken.contains("দাও") -> {
+                    confirmPendingActionPlan(speakResult = isContinuousVoice)
+                    return
+                }
+                lower in listOf("no", "cancel", "stop", "skip", "abort") ||
+                    spoken.contains("না") || spoken.contains("বাতিল") || spoken.contains("থাক") -> {
+                    dismissPendingActionPlan()
+                    container.voiceEngine.speak("ঠিক আছে বস, বাতিল করলাম।", autoListenAfterSpeak = isContinuousVoice)
+                    return
+                }
+            }
+        }
+
         when {
             lower == "done" || lower.contains("baki") || spoken.contains("DONE") -> {
                 container.stealthWebViewManager.resumeAfterHumanHandover()
-                container.voiceEngine.speak("Resuming your browser task now.")
+                container.voiceEngine.speak("Resuming your browser task now.", autoListenAfterSpeak = isContinuousVoice)
             }
             lower.contains("take my selfie") -> {
                 container.cameraVisionManager.takeHandsFreeSelfieWithCountdown()
@@ -510,16 +580,31 @@ class MainViewModel(
                 activeCommandJob = viewModelScope.launch {
                     _isExecuting.value = true
                     try {
-                        val res = container.aiRouterManager.processOwnerCommand(spoken)
-                        when (res) {
-                            is AgentExecutionResult.Success -> container.voiceEngine.speak(res.replyText.take(220))
+                        when (val res = container.aiRouterManager.processOwnerCommand(spoken)) {
+                            is AgentExecutionResult.Success -> {
+                                if (!res.navigateToTab.isNullOrBlank()) {
+                                    _requestedTab.value = res.navigateToTab
+                                }
+                                container.voiceEngine.speak(
+                                    res.replyText.take(280),
+                                    autoListenAfterSpeak = isContinuousVoice
+                                )
+                            }
                             is AgentExecutionResult.NeedsDisambiguation -> {
                                 _pendingDisambiguation.value = res.disambiguation
-                                container.voiceEngine.speak(res.promptMessage)
+                                container.voiceEngine.speak(res.promptMessage, autoListenAfterSpeak = false)
+                            }
+                            is AgentExecutionResult.NeedsActionConfirmation -> {
+                                _pendingActionPlan.value = res.plan
+                                _statusBanner.value = res.promptMessage
+                                container.voiceEngine.speak(
+                                    res.promptMessage.take(260),
+                                    autoListenAfterSpeak = true
+                                )
                             }
                             is AgentExecutionResult.BlockedByGuard -> {
                                 _statusBanner.value = res.reason
-                                container.voiceEngine.speak(res.reason.take(180))
+                                container.voiceEngine.speak(res.reason.take(180), autoListenAfterSpeak = false)
                             }
                         }
                     } catch (e: CancellationException) {
@@ -542,6 +627,7 @@ class MainViewModel(
     fun clearVoiceprints() = container.voiceEngine.clearVoiceprints()
     fun toggleVoiceLock(enabled: Boolean) = container.voiceEngine.setVoiceLockEnabled(enabled)
     fun toggleHandsFreeWake(enabled: Boolean) = container.voiceEngine.setHandsFreeWakeEnabled(enabled)
+    fun toggleContinuousVoiceChat(enabled: Boolean) = container.voiceEngine.setContinuousConversationEnabled(enabled)
     fun startListening(lang: String) = container.voiceEngine.startHandsFreeListening(lang, fromWakeMonitor = false, skipWakeWordCheck = true)
     fun stopVoice() = container.voiceEngine.interruptAllVoice()
     fun connectGeminiLive() = container.voiceEngine.connectGeminiLiveSession()
@@ -568,6 +654,9 @@ class MainViewModel(
         container.cameraVisionManager.bindCamera(owner, previewView, useFront)
     }
     fun enrollFace() = container.cameraVisionManager.enrollOwnerFace()
+    fun enrollFaceFromPhoto(uri: Uri) = container.cameraVisionManager.enrollOwnerFaceFromPhotoUri(uri)
+    fun verifyFaceFromPhoto(uri: Uri) = container.cameraVisionManager.verifyOwnerFaceFromPhotoUri(uri)
+    fun clearEnrolledFaces() = container.cameraVisionManager.clearFaceEmbeddings()
     fun verifyFaceUnlock() {
         container.cameraVisionManager.verifyOwnerFace {
             AgentAccessibilityService.instance?.disablePocketLockAndIdleScreen()
@@ -576,6 +665,36 @@ class MainViewModel(
     fun takeSelfieCountdown() = container.cameraVisionManager.takeHandsFreeSelfieWithCountdown()
     fun analyzeVideoUri(uri: Uri) = container.cameraVisionManager.analyzeVideoForSocialMetadata(uri)
     fun trimVideoUri(uri: Uri) = container.cameraVisionManager.trimClipWithMedia3(uri)
+
+    fun importVoiceAudioFile(uri: Uri) = container.voiceEngine.importAudioVoiceprintFromUri(uri)
+
+    fun importPersonalFileTile(uri: Uri, customTitle: String? = null) {
+        viewModelScope.launch {
+            container.ownerIdentityEngine.importFileOrImageTile(uri, customTitle)
+                .onSuccess { msg -> _statusBanner.value = msg }
+                .onFailure { err -> _statusBanner.value = "Import failed: ${err.message}" }
+        }
+    }
+
+    fun addManualIdentityTile(title: String, category: String, detailText: String) {
+        viewModelScope.launch {
+            container.ownerIdentityEngine.addManualDetailTile(title, category, detailText)
+                .onSuccess { msg -> _statusBanner.value = msg }
+                .onFailure { err -> _statusBanner.value = "Failed: ${err.message}" }
+        }
+    }
+
+    fun deleteIdentityTile(tileId: String) {
+        container.ownerIdentityEngine.deleteTile(tileId)
+    }
+
+    fun scanPhoneIntoMemory() {
+        viewModelScope.launch {
+            container.ownerIdentityEngine.scanDeviceIntoMemory()
+                .onSuccess { msg -> _statusBanner.value = msg }
+                .onFailure { err -> _statusBanner.value = "Phone scan failed: ${err.message}" }
+        }
+    }
 
     fun configureWebView(webView: WebView) = container.stealthWebViewManager.configureWebView(webView)
     fun loadWebUrl(url: String) = container.stealthWebViewManager.loadUrl(url)

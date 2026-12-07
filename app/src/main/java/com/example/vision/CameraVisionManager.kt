@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Base64
@@ -50,6 +51,8 @@ import kotlin.math.sqrt
 data class CameraVisionState(
     val cameraReady: Boolean = false,
     val ownerFaceEnrolled: Boolean = false,
+    val enrolledFacesCount: Int = 0,
+    val ownerAvatarPath: String = "",
     val lastFaceVerified: Boolean? = null,
     val lastFaceSimilarity: Float = 0f,
     val selfieCountdown: Int? = null,
@@ -85,7 +88,11 @@ class CameraVisionManager(
     }
 
     private val _state = MutableStateFlow(
-        CameraVisionState(ownerFaceEnrolled = vaultManager.getFaceEmbeddingJson().isNotBlank())
+        CameraVisionState(
+            ownerFaceEnrolled = loadFaceEmbeddings().isNotEmpty(),
+            enrolledFacesCount = loadFaceEmbeddings().size,
+            ownerAvatarPath = vaultManager.getOwnerAvatarPath().takeIf { File(it).exists() }.orEmpty()
+        )
     )
     val state: StateFlow<CameraVisionState> = _state.asStateFlow()
 
@@ -160,19 +167,130 @@ class CameraVisionManager(
                 _state.value = _state.value.copy(lastStatus = "No clear face with landmarks detected. Look at camera.")
                 return@launch
             }
-            val arr = JSONArray().apply { embedding.forEach { put(it.toDouble()) } }
-            vaultManager.saveFaceEmbeddingJson(arr.toString())
+            val updated = loadFaceEmbeddings().toMutableList().apply {
+                if (size >= 10) removeAt(0)
+                add(embedding)
+            }
+            saveFaceEmbeddings(updated)
             _state.value = _state.value.copy(
                 ownerFaceEnrolled = true,
-                lastStatus = "Owner face embedding enrolled securely."
+                enrolledFacesCount = updated.size,
+                lastFaceVerified = true,
+                lastFaceSimilarity = 1.0f,
+                lastStatus = "Owner live face enrolled securely (#${updated.size} saved)."
             )
-            memoryManager.logActivity("CameraVision", "EnrollFace", "Saved owner facial embedding")
+            memoryManager.logActivity("CameraVision", "EnrollFace", "Saved live owner face embedding (#${updated.size})")
         }
     }
 
+    fun enrollOwnerFaceFromPhotoUri(photoUri: Uri) {
+        scope.launch {
+            _state.value = _state.value.copy(
+                isProcessingMedia = true,
+                lastStatus = "Scanning uploaded owner photo via ML Kit..."
+            )
+            val input = withContext(Dispatchers.IO) {
+                runCatching { InputImage.fromFilePath(context, photoUri) }.getOrNull()
+            }
+            if (input == null) {
+                _state.value = _state.value.copy(
+                    isProcessingMedia = false,
+                    lastStatus = "Could not read selected image."
+                )
+                return@launch
+            }
+            val faces = suspendCancellableCoroutine<List<Face>> { cont ->
+                faceDetector.process(input)
+                    .addOnSuccessListener { list -> if (cont.isActive) cont.resume(list) }
+                    .addOnFailureListener { if (cont.isActive) cont.resume(emptyList()) }
+            }
+            val face = faces.firstOrNull()
+            val embedding = face?.let { computeNormalizedFacialGeometry(it) }
+            if (embedding == null) {
+                _state.value = _state.value.copy(
+                    isProcessingMedia = false,
+                    lastStatus = "No clear front face detected in selected photo. Pick a clear portrait."
+                )
+                return@launch
+            }
+            val savedAvatar = withContext(Dispatchers.IO) { saveAvatarThumbnail(photoUri) }
+            val updated = loadFaceEmbeddings().toMutableList().apply {
+                if (size >= 10) removeAt(0)
+                add(embedding)
+            }
+            saveFaceEmbeddings(updated)
+            if (savedAvatar != null) {
+                vaultManager.saveOwnerAvatarPath(savedAvatar)
+            }
+            _state.value = _state.value.copy(
+                isProcessingMedia = false,
+                ownerFaceEnrolled = true,
+                enrolledFacesCount = updated.size,
+                ownerAvatarPath = savedAvatar ?: _state.value.ownerAvatarPath,
+                lastFaceVerified = true,
+                lastFaceSimilarity = 1.0f,
+                lastStatus = "Owner photo face saved (#${updated.size} angles stored)!"
+            )
+            memoryManager.logActivity("CameraVision", "EnrollFacePhoto", "Enrolled owner face from uploaded photo (#${updated.size})")
+        }
+    }
+
+    fun verifyOwnerFaceFromPhotoUri(photoUri: Uri) {
+        val enrolledList = loadFaceEmbeddings()
+        if (enrolledList.isEmpty()) {
+            _state.value = _state.value.copy(lastStatus = "Enroll owner face or upload a photo first.")
+            return
+        }
+        scope.launch {
+            _state.value = _state.value.copy(isProcessingMedia = true, lastStatus = "Checking uploaded photo against Owner Face Lock...")
+            val input = withContext(Dispatchers.IO) {
+                runCatching { InputImage.fromFilePath(context, photoUri) }.getOrNull()
+            }
+            val faces = if (input != null) {
+                suspendCancellableCoroutine<List<Face>> { cont ->
+                    faceDetector.process(input)
+                        .addOnSuccessListener { list -> if (cont.isActive) cont.resume(list) }
+                        .addOnFailureListener { if (cont.isActive) cont.resume(emptyList()) }
+                }
+            } else emptyList()
+            val sample = faces.firstOrNull()?.let { computeNormalizedFacialGeometry(it) }
+            if (sample == null) {
+                _state.value = _state.value.copy(
+                    isProcessingMedia = false,
+                    lastFaceVerified = false,
+                    lastStatus = "No clear face detected in uploaded verification photo."
+                )
+                return@launch
+            }
+            val sim = enrolledList.maxOf { cosineSimilarity(it, sample) }
+            val ok = sim >= FACE_MATCH_THRESHOLD
+            _state.value = _state.value.copy(
+                isProcessingMedia = false,
+                lastFaceVerified = ok,
+                lastFaceSimilarity = sim,
+                lastStatus = if (ok) "Photo verified as Owner (${(sim * 100).toInt()}%)!" else "Photo NOT Owner (${(sim * 100).toInt()}%)."
+            )
+        }
+    }
+
+    fun clearFaceEmbeddings() {
+        vaultManager.saveFaceEmbeddingJson("")
+        vaultManager.saveFaceEmbeddingsJson("[]")
+        vaultManager.saveOwnerAvatarPath("")
+        runCatching { File(context.filesDir, "owner_avatar.jpg").delete() }
+        _state.value = _state.value.copy(
+            ownerFaceEnrolled = false,
+            enrolledFacesCount = 0,
+            ownerAvatarPath = "",
+            lastFaceVerified = null,
+            lastFaceSimilarity = 0f,
+            lastStatus = "Cleared enrolled owner face photos."
+        )
+    }
+
     fun verifyOwnerFace(onVerified: (() -> Unit)? = null) {
-        val enrolledRaw = vaultManager.getFaceEmbeddingJson()
-        if (enrolledRaw.isBlank()) {
+        val enrolledList = loadFaceEmbeddings()
+        if (enrolledList.isEmpty()) {
             _state.value = _state.value.copy(lastStatus = "Enroll owner face first.")
             return
         }
@@ -191,8 +309,7 @@ class CameraVisionManager(
                 )
                 return@launch
             }
-            val enrolled = parseFloatArray(enrolledRaw)
-            val sim = cosineSimilarity(enrolled, sample)
+            val sim = enrolledList.maxOf { cosineSimilarity(it, sample) }
             val ok = sim >= FACE_MATCH_THRESHOLD
             _state.value = _state.value.copy(
                 lastFaceVerified = ok,
@@ -410,9 +527,46 @@ class CameraVisionManager(
         return FloatArray(raw.size) { i -> raw[i] / denom }
     }
 
-    private fun parseFloatArray(raw: String): FloatArray {
-        val arr = JSONArray(raw)
-        return FloatArray(arr.length()) { i -> arr.getDouble(i).toFloat() }
+    private fun saveAvatarThumbnail(photoUri: Uri): String? = runCatching {
+        context.contentResolver.openInputStream(photoUri)?.use { stream ->
+            val decoded = BitmapFactory.decodeStream(stream) ?: return null
+            val scale = 256f / maxOf(decoded.width, decoded.height).coerceAtLeast(1)
+            val targetW = (decoded.width * scale).toInt().coerceIn(64, 256)
+            val targetH = (decoded.height * scale).toInt().coerceIn(64, 256)
+            val thumb = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+            val outFile = File(context.filesDir, "owner_avatar.jpg")
+            outFile.outputStream().use { fos ->
+                thumb.compress(Bitmap.CompressFormat.JPEG, 85, fos)
+            }
+            if (thumb != decoded) thumb.recycle()
+            decoded.recycle()
+            outFile.absolutePath
+        }
+    }.getOrNull()
+
+    private fun loadFaceEmbeddings(): List<FloatArray> {
+        val raw = vaultManager.getFaceEmbeddingsJson()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val vec = arr.optJSONArray(i) ?: return@mapNotNull null
+                FloatArray(vec.length()) { j -> vec.getDouble(j).toFloat() }
+            }.filter { it.isNotEmpty() }
+        }.getOrElse { emptyList() }
+    }
+
+    private fun saveFaceEmbeddings(list: List<FloatArray>) {
+        val arr = JSONArray()
+        list.forEach { vec ->
+            val jv = JSONArray()
+            vec.forEach { jv.put(it.toDouble()) }
+            arr.put(jv)
+        }
+        vaultManager.saveFaceEmbeddingsJson(arr.toString())
+        list.lastOrNull()?.let { latest ->
+            val single = JSONArray().apply { latest.forEach { put(it.toDouble()) } }
+            vaultManager.saveFaceEmbeddingJson(single.toString())
+        }
     }
 
     private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {

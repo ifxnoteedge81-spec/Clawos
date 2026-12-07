@@ -1,5 +1,6 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -9,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -34,6 +36,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,7 +105,9 @@ private fun ClawOSRoot(
     val lifecycleOwner = LocalLifecycleOwner.current
     var activeTab by remember { mutableStateOf(ClawTab.COMMAND) }
     var pendingBackupPassphrase by remember { mutableStateOf("") }
+    var pendingDocTileTitle by remember { mutableStateOf<String?>(null) }
     var videoPickForTrim by remember { mutableStateOf(false) }
+    var pendingPermissionCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -122,8 +127,20 @@ private fun ClawOSRoot(
 
     val runtimePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) {
+    ) { granted ->
         vm.refreshSystemAndPermissions()
+        val cb = pendingPermissionCallback
+        pendingPermissionCallback = null
+        if (granted) cb?.invoke()
+    }
+
+    val runWithMicPermission: (() -> Unit) -> Unit = { action ->
+        if (vm.hasMicPermission()) {
+            action()
+        } else {
+            pendingPermissionCallback = action
+            runtimePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     val specialSettingsLauncher = rememberLauncherForActivityResult(
@@ -157,6 +174,33 @@ private fun ClawOSRoot(
         }
     }
 
+    val voiceAudioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importVoiceAudioFile(uri)
+    }
+
+    val faceEnrollPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.enrollFaceFromPhoto(uri)
+    }
+
+    val faceVerifyPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) vm.verifyFaceFromPhoto(uri)
+    }
+
+    val personalDocPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.importPersonalFileTile(uri, pendingDocTileTitle)
+            pendingDocTileTitle = null
+        }
+    }
+
     val providers by vm.providers.collectAsStateWithLifecycle()
     val profile by vm.profile.collectAsStateWithLifecycle()
     val dailyTokensUsed by vm.dailyTokensUsed.collectAsStateWithLifecycle()
@@ -167,12 +211,17 @@ private fun ClawOSRoot(
     val isExecuting by vm.isExecuting.collectAsStateWithLifecycle()
     val statusBanner by vm.statusBanner.collectAsStateWithLifecycle()
     val pendingDisambiguation by vm.pendingDisambiguation.collectAsStateWithLifecycle()
+    val pendingActionPlan by vm.pendingActionPlan.collectAsStateWithLifecycle()
+    val requestedTab by vm.requestedTab.collectAsStateWithLifecycle()
     val mobileGuardPrompt by vm.mobileGuardPrompt.collectAsStateWithLifecycle()
     val checklist by vm.permissionChecklist.collectAsStateWithLifecycle()
     val restrictedAck by vm.restrictedGuideAck.collectAsStateWithLifecycle()
     val xosAck by vm.xosGuideAck.collectAsStateWithLifecycle()
     val memorySnapshot by vm.memorySnapshot.collectAsStateWithLifecycle()
     val skills by vm.skills.collectAsStateWithLifecycle()
+    val identityTiles by vm.identityTiles.collectAsStateWithLifecycle()
+    val identityBusy by vm.identityBusy.collectAsStateWithLifecycle()
+    val identityStatus by vm.identityStatus.collectAsStateWithLifecycle()
     val otaStatus by vm.otaStatus.collectAsStateWithLifecycle()
     val crashes by vm.crashes.collectAsStateWithLifecycle()
     val voiceState by vm.voiceState.collectAsStateWithLifecycle()
@@ -183,6 +232,22 @@ private fun ClawOSRoot(
     val notifListenerConnected by vm.notifListenerConnected.collectAsStateWithLifecycle()
     val heartbeatStatus by vm.heartbeatStatus.collectAsStateWithLifecycle()
     val antiTheftState by vm.antiTheftState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(requestedTab) {
+        val target = requestedTab ?: return@LaunchedEffect
+        val mapped = when (target.uppercase()) {
+            "COMMAND" -> ClawTab.COMMAND
+            "ORGANS" -> ClawTab.ORGANS
+            "BROWSER" -> ClawTab.BROWSER
+            "GUARD" -> ClawTab.GUARD
+            "HEALTH" -> ClawTab.HEALTH
+            "MEMORY" -> ClawTab.MEMORY
+            "SETTINGS" -> ClawTab.SETTINGS
+            else -> null
+        }
+        if (mapped != null) activeTab = mapped
+        vm.consumeRequestedTab()
+    }
 
     val launchSpecialPermission: (SpecialPermissionType) -> Unit = { type ->
         val intent = when (type) {
@@ -258,15 +323,21 @@ private fun ClawOSRoot(
                         lastActiveRoute = lastActiveRoute,
                         networkStatus = networkStatus,
                         health = health,
+                        voiceState = voiceState,
                         transcripts = transcripts,
                         isExecuting = isExecuting,
                         statusBanner = statusBanner,
                         pendingDisambiguation = pendingDisambiguation,
+                        pendingActionPlan = pendingActionPlan,
                         mobileGuardPrompt = mobileGuardPrompt,
                         hasAnyApiKey = container.vaultManager.hasAnyConfiguredApiKey(),
                         onSendCommand = { text, bypass -> vm.sendCommand(text, bypassMobileGuard = bypass) },
                         onCancelCommand = vm::cancelCommand,
-                        onStartVoiceInput = { vm.startListening("bn-BD") },
+                        onStartVoiceInput = { runWithMicPermission { vm.startListening("bn-BD") } },
+                        onToggleContinuousVoice = vm::toggleContinuousVoiceChat,
+                        onQuickEnrollVoice = { runWithMicPermission { vm.enrollVoice("CommandHub") } },
+                        onConfirmActionPlan = { vm.confirmPendingActionPlan(speakResult = false) },
+                        onDismissActionPlan = vm::dismissPendingActionPlan,
                         onConfirmDisambiguation = vm::confirmDisambiguation,
                         onDismissDisambiguation = vm::dismissDisambiguation,
                         onDismissMobileGuard = vm::dismissMobileGuardPrompt,
@@ -278,12 +349,14 @@ private fun ClawOSRoot(
                         accessibilityStatus = accessibilityStatus,
                         cameraState = cameraState,
                         health = health,
-                        onEnrollVoice = vm::enrollVoice,
-                        onVerifyVoice = vm::verifyVoice,
+                        onEnrollVoice = { env -> runWithMicPermission { vm.enrollVoice(env) } },
+                        onPickVoiceAudioFile = { voiceAudioPicker.launch(arrayOf("audio/*")) },
+                        onVerifyVoice = { runWithMicPermission { vm.verifyVoice() } },
                         onClearVoiceprints = vm::clearVoiceprints,
                         onToggleVoiceLock = vm::toggleVoiceLock,
                         onToggleHandsFreeWake = vm::toggleHandsFreeWake,
-                        onStartListening = vm::startListening,
+                        onToggleContinuousVoice = vm::toggleContinuousVoiceChat,
+                        onStartListening = { lang -> runWithMicPermission { vm.startListening(lang) } },
                         onStopVoice = vm::stopVoice,
                         onConnectGeminiLive = vm::connectGeminiLive,
                         onDisconnectGeminiLive = vm::disconnectGeminiLive,
@@ -293,7 +366,26 @@ private fun ClawOSRoot(
                         onClickElement = vm::clickElement,
                         onOpenPlayStoreApp = vm::openPlayStoreApp,
                         onBindCamera = vm::bindCamera,
+                        onOpenCameraRequested = {
+                            if (vm.hasCameraPermission()) {
+                                true
+                            } else {
+                                runtimePermissionLauncher.launch(Manifest.permission.CAMERA)
+                                false
+                            }
+                        },
                         onEnrollFace = vm::enrollFace,
+                        onPickFaceEnrollPhoto = {
+                            faceEnrollPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onPickFaceVerifyPhoto = {
+                            faceVerifyPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onClearFaces = vm::clearEnrolledFaces,
                         onVerifyFaceUnlock = vm::verifyFaceUnlock,
                         onTakeSelfieCountdown = vm::takeSelfieCountdown,
                         onPickVideoAnalyze = {
@@ -365,6 +457,24 @@ private fun ClawOSRoot(
                     ClawTab.MEMORY -> MemorySkillsScreen(
                         snapshot = memorySnapshot,
                         skills = skills,
+                        identityTiles = identityTiles,
+                        identityBusy = identityBusy,
+                        identityStatus = identityStatus,
+                        voiceSamplesCount = voiceState.enrolledSamplesCount,
+                        faceSamplesCount = cameraState.enrolledFacesCount,
+                        onPickVoiceAudioFile = { voiceAudioPicker.launch(arrayOf("audio/*")) },
+                        onPickFaceEnrollPhoto = {
+                            faceEnrollPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onPickPersonalDocumentFile = { title ->
+                            pendingDocTileTitle = title
+                            personalDocPicker.launch(arrayOf("text/*", "application/pdf", "application/json", "image/*", "*/*"))
+                        },
+                        onAddManualIdentityTile = vm::addManualIdentityTile,
+                        onDeleteIdentityTile = vm::deleteIdentityTile,
+                        onScanPhoneIntoMemory = vm::scanPhoneIntoMemory,
                         onSaveMarkdown = vm::saveMarkdown,
                         onCompactHistory = vm::forceCompactHistory,
                         onSaveSkill = vm::saveSkill,

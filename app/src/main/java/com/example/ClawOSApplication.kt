@@ -9,6 +9,7 @@ import com.example.core.LaneQueue
 import com.example.core.VaultManager
 import com.example.data.AgentDatabase
 import com.example.memory.MemoryManager
+import com.example.memory.OwnerIdentityEngine
 import com.example.ota.UpdateManager
 import com.example.security.DeviceAdminController
 import com.example.security.RemoteCommandService
@@ -40,6 +41,16 @@ class AppContainer(application: Application) {
         skillManager = skillManager,
         sensorHealthManager = sensorHealthManager
     )
+    val ownerIdentityEngine = OwnerIdentityEngine(
+        context = application,
+        vaultManager = vaultManager,
+        memoryManager = memoryManager,
+        aiRouterManager = aiRouterManager
+    ).also { identityEngine ->
+        aiRouterManager.onScanDeviceIntoMemory = {
+            identityEngine.scanDeviceIntoMemory().getOrElse { "Scan error: ${it.message}" }
+        }
+    }
     val updateManager = UpdateManager(application, vaultManager)
 
     // Phase 2 Organs

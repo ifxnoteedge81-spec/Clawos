@@ -11,9 +11,14 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -63,7 +68,9 @@ data class VoiceEngineState(
     val isSpeaking: Boolean = false,
     val bluetoothScoConnected: Boolean = false,
     val handsFreeWakeEnabled: Boolean = true,
+    val continuousConversationEnabled: Boolean = true,
     val isWakeMonitorActive: Boolean = false,
+    val isConversationActive: Boolean = false,
     val hardwareNsAvailable: Boolean = false,
     val hardwareAecAvailable: Boolean = false,
     val micYieldedForCall: Boolean = false,
@@ -86,7 +93,9 @@ class VoiceEngine(
     companion object {
         private const val SAMPLE_RATE = 16_000
         private const val MFCC_COEFFS = 13
-        private const val VOICE_MATCH_THRESHOLD = 0.78f
+        private const val VOICE_MATCH_THRESHOLD = 0.74f
+        private const val VOICEPRINT_SCHEMA_V2 = 2
+        private const val WAKE_RING_SAMPLES = 24_000 // 1.5s @ 16kHz
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -105,8 +114,9 @@ class VoiceEngine(
     private var pendingAutoListenAfterSpeak = false
     private var geminiLiveSocket: WebSocket? = null
     private val okHttp = OkHttpClient()
+    private var consecutiveFollowUpMisses = 0
 
-    private var onRecognizedCommandCallback: ((String) -> Unit)? = null
+    private var onRecognizedCommandCallback: ((String, Boolean) -> Unit)? = null
     private var telephonyCallback: Any? = null
     @Suppress("DEPRECATION")
     private var legacyPhoneListener: PhoneStateListener? = null
@@ -130,8 +140,14 @@ class VoiceEngine(
     }
 
     init {
+        if (vaultManager.getVoiceprintSchemaVersion() < VOICEPRINT_SCHEMA_V2) {
+            vaultManager.saveVoiceprintsJson("[]")
+            vaultManager.setVoiceprintSchemaVersion(VOICEPRINT_SCHEMA_V2)
+        }
         _state.value = _state.value.copy(
-            handsFreeWakeEnabled = vaultManager.isHandsFreeWakeEnabled()
+            handsFreeWakeEnabled = vaultManager.isHandsFreeWakeEnabled(),
+            voiceLockEnabled = vaultManager.isVoiceLockEnabled(),
+            continuousConversationEnabled = vaultManager.isContinuousVoiceChatEnabled()
         )
         tts = TextToSpeech(context.applicationContext, this)
         refreshEnrolledCount()
@@ -144,7 +160,8 @@ class VoiceEngine(
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
         if (ttsReady) {
-            tts?.language = Locale.US
+            tts?.language = Locale.forLanguageTag("bn-BD")
+            tts?.setSpeechRate(1.06f)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     mainHandler.post {
@@ -158,13 +175,16 @@ class VoiceEngine(
                         abandonAudioFocus()
                         if (pendingAutoListenAfterSpeak) {
                             pendingAutoListenAfterSpeak = false
-                            startHandsFreeListening(
-                                languageTag = "bn-BD",
-                                fromWakeMonitor = true,
-                                skipWakeWordCheck = true
-                            )
+                            mainHandler.postDelayed({
+                                startHandsFreeListening(
+                                    languageTag = "bn-BD",
+                                    fromWakeMonitor = true,
+                                    skipWakeWordCheck = true,
+                                    fromConversationLoop = true
+                                )
+                            }, 280L)
                         } else {
-                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
+                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 450L)
                         }
                     }
                 }
@@ -175,7 +195,7 @@ class VoiceEngine(
                         pendingAutoListenAfterSpeak = false
                         _state.value = _state.value.copy(isSpeaking = false)
                         abandonAudioFocus()
-                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 450L)
                     }
                 }
 
@@ -184,19 +204,31 @@ class VoiceEngine(
                         pendingAutoListenAfterSpeak = false
                         _state.value = _state.value.copy(isSpeaking = false)
                         abandonAudioFocus()
-                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 450L)
                     }
                 }
             })
         }
     }
 
-    fun setOnRecognizedCommandListener(listener: (String) -> Unit) {
+    fun setOnRecognizedCommandListener(listener: (spokenText: String, isContinuousVoiceSession: Boolean) -> Unit) {
         onRecognizedCommandCallback = listener
     }
 
     fun setVoiceLockEnabled(enabled: Boolean) {
-        _state.value = _state.value.copy(voiceLockEnabled = enabled)
+        vaultManager.setVoiceLockEnabled(enabled)
+        _state.value = _state.value.copy(
+            voiceLockEnabled = enabled,
+            lastStatus = if (enabled) "Owner Voice Lock ON (only your voice unlocks mic)" else "Owner Voice Lock OFF"
+        )
+    }
+
+    fun setContinuousConversationEnabled(enabled: Boolean) {
+        vaultManager.setContinuousVoiceChatEnabled(enabled)
+        _state.value = _state.value.copy(
+            continuousConversationEnabled = enabled,
+            isConversationActive = if (!enabled) false else _state.value.isConversationActive
+        )
     }
 
     fun setHandsFreeWakeEnabled(enabled: Boolean) {
@@ -206,7 +238,10 @@ class VoiceEngine(
             ensureWakeMonitorIfReady()
         } else {
             stopWakeWordMonitor()
-            _state.value = _state.value.copy(lastStatus = "Hands-free Phone Mic wake paused.")
+            _state.value = _state.value.copy(
+                isConversationActive = false,
+                lastStatus = "Hands-free Phone Mic wake paused."
+            )
         }
     }
 
@@ -222,6 +257,14 @@ class VoiceEngine(
         wakeMonitorJob?.cancel()
         wakeMonitorJob = null
         _state.value = _state.value.copy(isWakeMonitorActive = false)
+    }
+
+    private fun playInstantAckChime() {
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 55)
+            mainHandler.postDelayed({ runCatching { tg.release() } }, 180L)
+        }
     }
 
     private fun startWakeWordMonitor() {
@@ -251,6 +294,7 @@ class VoiceEngine(
             var ns: NoiseSuppressor? = null
             var aec: AcousticEchoCanceler? = null
             var triggeredWakeSpeech = false
+            var ownerLockedOut = false
 
             try {
                 if (NoiseSuppressor.isAvailable()) {
@@ -260,42 +304,117 @@ class VoiceEngine(
                     aec = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
                 }
                 recorder.startRecording()
+
+                val enrolledNow = loadVoiceprints()
+                val lockActive = _state.value.voiceLockEnabled && enrolledNow.isNotEmpty()
                 mainHandler.post {
                     val modeLabel = if (_state.value.bluetoothScoConnected) "Bluetooth Mic" else "Phone Mic"
+                    val lockText = if (lockActive) "Owner Locked (${enrolledNow.size})" else "Enroll Voice to Lock"
                     _state.value = _state.value.copy(
                         isWakeMonitorActive = true,
-                        lastStatus = "Wake Monitor ON ($modeLabel — call 'Claw' / 'হ্যালো' / 'শুনছো')"
+                        lastStatus = "Wake Standby ($modeLabel • $lockText)"
                     )
                 }
 
-                val chunk = ShortArray(1280) // 80ms @ 16kHz
-                var noiseFloor = 0.012f
+                val chunk = ShortArray(960) // 60ms @ 16kHz for faster millisecond wake response
+                val ring = ShortArray(WAKE_RING_SAMPLES)
+                var ringWritePos = 0
+                var ringFilled = 0
+
+                var noiseFloor = 0.011f
                 var speechFrames = 0
+                var postTriggerCaptureChunks = 0
+                var capturingForSpeakerCheck = false
 
                 while (isActive) {
                     val read = recorder.read(chunk, 0, chunk.size)
                     if (read <= 0) {
-                        delay(40)
+                        delay(25)
                         continue
                     }
+
+                    for (i in 0 until read) {
+                        ring[ringWritePos] = chunk[i]
+                        ringWritePos = (ringWritePos + 1) % WAKE_RING_SAMPLES
+                        if (ringFilled < WAKE_RING_SAMPLES) ringFilled++
+                    }
+
                     var sumSq = 0.0
                     for (i in 0 until read) {
                         val s = chunk[i] / 32768f
                         sumSq += s * s
                     }
                     val rms = sqrt(sumSq / read).toFloat()
-                    noiseFloor = (0.96f * noiseFloor + 0.04f * minOf(rms, noiseFloor * 1.8f + 0.008f))
-                        .coerceIn(0.004f, 0.06f)
-                    val threshold = maxOf(0.040f, noiseFloor * 3.6f)
+                    noiseFloor = (0.96f * noiseFloor + 0.04f * minOf(rms, noiseFloor * 1.75f + 0.006f))
+                        .coerceIn(0.004f, 0.055f)
+                    val threshold = maxOf(0.028f, noiseFloor * 3.1f)
 
-                    if (rms >= threshold) {
-                        speechFrames++
-                        if (speechFrames >= 4) {
-                            triggeredWakeSpeech = true
-                            break
+                    if (!capturingForSpeakerCheck) {
+                        if (rms >= threshold) {
+                            speechFrames++
+                            if (speechFrames >= 3) { // ~180ms speech onset
+                                val enrolled = loadVoiceprints()
+                                if (!_state.value.voiceLockEnabled || enrolled.isEmpty()) {
+                                    triggeredWakeSpeech = true
+                                    break
+                                } else {
+                                    // Capture ~600ms more audio of the wake phrase so speaker MFCC verification is accurate
+                                    capturingForSpeakerCheck = true
+                                    postTriggerCaptureChunks = 0
+                                }
+                            }
+                        } else {
+                            speechFrames = (speechFrames - 1).coerceAtLeast(0)
                         }
                     } else {
-                        speechFrames = (speechFrames - 1).coerceAtLeast(0)
+                        postTriggerCaptureChunks++
+                        if (postTriggerCaptureChunks >= 10 || (rms < threshold * 0.65f && postTriggerCaptureChunks >= 5)) {
+                            val enrolled = loadVoiceprints()
+                            if (!_state.value.voiceLockEnabled || enrolled.isEmpty()) {
+                                triggeredWakeSpeech = true
+                                break
+                            }
+                            val sampleLen = ringFilled.coerceAtMost(WAKE_RING_SAMPLES)
+                            val phrasePcm = ShortArray(sampleLen)
+                            val startIdx = (ringWritePos - sampleLen + WAKE_RING_SAMPLES) % WAKE_RING_SAMPLES
+                            for (i in 0 until sampleLen) {
+                                phrasePcm[i] = ring[(startIdx + i) % WAKE_RING_SAMPLES]
+                            }
+
+                            val cleaned = applySpectralNoiseGate(phrasePcm)
+                            val (sampleMfcc, voicedFrames) = computeMfccWithFrameCount(cleaned)
+                            val bestSim = if (voicedFrames >= 5) {
+                                enrolled.maxOf { cosineSimilarity(it, sampleMfcc) }
+                            } else {
+                                0f
+                            }
+
+                            if (bestSim >= VOICE_MATCH_THRESHOLD) {
+                                triggeredWakeSpeech = true
+                                mainHandler.post {
+                                    _state.value = _state.value.copy(
+                                        lastMatchConfidence = bestSim,
+                                        lastVoiceLockPassed = true
+                                    )
+                                }
+                                break
+                            } else {
+                                // Non-owner speaker rejected BEFORE turning on SpeechRecognizer!
+                                ownerLockedOut = true
+                                capturingForSpeakerCheck = false
+                                speechFrames = 0
+                                ringFilled = 0
+                                ringWritePos = 0
+                                mainHandler.post {
+                                    _state.value = _state.value.copy(
+                                        lastMatchConfidence = bestSim,
+                                        lastVoiceLockPassed = false,
+                                        lastStatus = "Voice Lock blocked other voice (${(bestSim * 100).toInt()}% < ${(VOICE_MATCH_THRESHOLD * 100).toInt()}%)"
+                                    )
+                                }
+                                delay(450L)
+                            }
+                        }
                     }
                 }
             } catch (_: CancellationException) {
@@ -310,11 +429,16 @@ class VoiceEngine(
                 mainHandler.post {
                     _state.value = _state.value.copy(isWakeMonitorActive = false)
                     if (triggeredWakeSpeech && _state.value.handsFreeWakeEnabled && !_state.value.micYieldedForCall) {
+                        playInstantAckChime()
+                        consecutiveFollowUpMisses = 0
                         startHandsFreeListening(
                             languageTag = "bn-BD",
                             fromWakeMonitor = true,
-                            skipWakeWordCheck = false
+                            skipWakeWordCheck = false,
+                            fromConversationLoop = false
                         )
+                    } else if (ownerLockedOut) {
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 400L)
                     }
                 }
             }
@@ -334,6 +458,7 @@ class VoiceEngine(
             lastVoiceLockPassed = null,
             lastStatus = "Cleared enrolled owner voiceprints."
         )
+        ensureWakeMonitorIfReady()
     }
 
     fun refreshBluetoothAudioState() {
@@ -422,9 +547,9 @@ class VoiceEngine(
     }
 
     /**
-     * Captures 2.5s PCM using Layer 1 (BT SCO VOICE_COMMUNICATION or Phone Mic),
+     * Captures 3s PCM using Layer 1 (BT SCO or Phone Mic),
      * Layer 2 (Android NoiseSuppressor + AcousticEchoCanceler),
-     * Layer 3 (On-device Spectral Noise Gate DSP), and saves MFCC voiceprint.
+     * Layer 3 (On-device Spectral Noise Gate DSP), and saves c[1..13] speaker MFCC voiceprint.
      */
     fun enrollOwnerVoiceSample(environmentLabel: String = "Normal") {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -438,24 +563,27 @@ class VoiceEngine(
 
         stopWakeWordMonitor()
         scope.launch {
-            delay(120)
+            delay(100)
             _state.value = _state.value.copy(
                 isRecordingVoiceprint = true,
-                lastStatus = "Recording 2.5s owner voice sample ($environmentLabel) with 3-Layer ENC..."
+                lastStatus = "Speak clearly for 3 seconds (e.g. 'হ্যালো ক্ল, আমার কথা শোনো')..."
             )
             val result = withContext(Dispatchers.IO) {
-                captureFilteredPcmAndMfcc(durationMs = 2500)
+                captureFilteredPcmAndMfcc(durationMs = 3000)
             }
             result.onSuccess { (mfcc, nsAvail, aecAvail) ->
                 val list = loadVoiceprints().toMutableList()
                 list.add(mfcc)
                 saveVoiceprints(list)
+                vaultManager.setVoiceprintSchemaVersion(VOICEPRINT_SCHEMA_V2)
                 _state.value = _state.value.copy(
                     isRecordingVoiceprint = false,
                     hardwareNsAvailable = nsAvail,
                     hardwareAecAvailable = aecAvail,
                     enrolledSamplesCount = list.size,
-                    lastStatus = "Enrolled '$environmentLabel' sample (#${list.size}) | NS=$nsAvail AEC=$aecAvail"
+                    lastVoiceLockPassed = true,
+                    lastMatchConfidence = 1.0f,
+                    lastStatus = "Owner Voice Locked! (#${list.size} saved | NS=$nsAvail AEC=$aecAvail)"
                 )
                 memoryManager.logActivity("VoiceEngine", "EnrollVoice", "Saved $environmentLabel voiceprint (#${list.size})")
             }.onFailure { err ->
@@ -464,7 +592,227 @@ class VoiceEngine(
                     lastStatus = "Enrollment failed: ${err.message}"
                 )
             }
-            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
+            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 400L)
+        }
+    }
+
+    /**
+     * Imports an uploaded owner voice recording (3s up to 15+ minutes: .mp3, .m4a, .wav, .ogg, .aac).
+     * Decodes audio via MediaExtractor + MediaCodec into 16kHz mono PCM segments, tracks voiced speech
+     * across the whole recording, and stores representative MFCC speaker vectors + centroid in Vault.
+     */
+    fun importAudioVoiceprintFromUri(audioUri: Uri, label: String = "Uploaded Audio") {
+        if (_state.value.isRecordingVoiceprint) return
+        stopWakeWordMonitor()
+        scope.launch {
+            delay(80)
+            _state.value = _state.value.copy(
+                isRecordingVoiceprint = true,
+                lastStatus = "Analyzing uploaded voice recording (tracking speaker tone)..."
+            )
+            val result = withContext(Dispatchers.IO) {
+                decodeAudioSegmentsMfcc(audioUri)
+            }
+            result.onSuccess { (segments, durationSec) ->
+                val list = loadVoiceprints().toMutableList()
+                // Keep total voiceprint bank compact & rich (up to 20 vectors including newest segments)
+                segments.forEach { seg ->
+                    if (list.size >= 20) list.removeAt(0)
+                    list.add(seg)
+                }
+                saveVoiceprints(list)
+                vaultManager.setVoiceprintSchemaVersion(VOICEPRINT_SCHEMA_V2)
+                _state.value = _state.value.copy(
+                    isRecordingVoiceprint = false,
+                    enrolledSamplesCount = list.size,
+                    lastVoiceLockPassed = true,
+                    lastMatchConfidence = 1.0f,
+                    lastStatus = "Tracked ${segments.size} voice segments (${durationSec}s audio) -> Owner Voice Locked (#${list.size} total)!"
+                )
+                memoryManager.logActivity(
+                    "VoiceEngine",
+                    "ImportAudioVoiceprint",
+                    "Tracked ${segments.size} MFCC segments from ${durationSec}s $label"
+                )
+            }.onFailure { err ->
+                _state.value = _state.value.copy(
+                    isRecordingVoiceprint = false,
+                    lastStatus = "Audio voiceprint import failed: ${err.message}"
+                )
+            }
+            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 450L)
+        }
+    }
+
+    private fun decodeAudioSegmentsMfcc(audioUri: Uri): Result<Pair<List<FloatArray>, Int>> = runCatching {
+        val pfd = context.contentResolver.openFileDescriptor(audioUri, "r")
+            ?: error("Could not open audio file.")
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(pfd.fileDescriptor)
+            var trackIndex = -1
+            var trackFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIndex = i
+                    trackFormat = fmt
+                    break
+                }
+            }
+            require(trackIndex >= 0 && trackFormat != null) { "No audio track found in file." }
+            extractor.selectTrack(trackIndex)
+
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME)!!
+            val srcRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            val srcChannels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            } else 1
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION)
+            } else 0L
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(trackFormat, null, null, 0)
+            codec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var currentOutRate = srcRate
+            var currentChannels = srcChannels
+
+            val segmentSamples = SAMPLE_RATE * 3 // 3-second analysis windows
+            val segmentBuf = ShortArray(segmentSamples)
+            var segFill = 0
+            val extractedVectors = mutableListOf<FloatArray>()
+            var resamplePhase = 0.0
+            var totalDecodedSamples16k = 0L
+            // Cap decoded processing to 20 minutes (1200s) to protect memory/time
+            val maxSamples16k = 1200L * SAMPLE_RATE
+            var idleTries = 0
+
+            while (!outputDone && totalDecodedSamples16k < maxSamples16k) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val pts = extractor.sampleTime
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) {
+                            idleTries++
+                            if (idleTries > 200) break
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        idleTries = 0
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            currentOutRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            currentChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        idleTries = 0
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val shortBuf = outBuf.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val pcm = ShortArray(shortBuf.remaining())
+                            shortBuf.get(pcm)
+
+                            val frameCount = pcm.size / currentChannels
+                            val step = currentOutRate.toDouble() / SAMPLE_RATE.toDouble()
+                            while (resamplePhase < frameCount) {
+                                val frameIdx = resamplePhase.toInt()
+                                var monoSum = 0
+                                val base = frameIdx * currentChannels
+                                for (ch in 0 until currentChannels) {
+                                    monoSum += pcm[base + ch].toInt()
+                                }
+                                val monoSample = (monoSum / currentChannels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                segmentBuf[segFill++] = monoSample
+                                totalDecodedSamples16k++
+
+                                if (segFill >= segmentSamples) {
+                                    val cleaned = applySpectralNoiseGate(segmentBuf)
+                                    val (vec, voicedFrames) = computeMfccWithFrameCount(cleaned)
+                                    if (voicedFrames >= 10) {
+                                        extractedVectors.add(vec)
+                                    }
+                                    segFill = 0
+                                }
+                                resamplePhase += step
+                            }
+                            resamplePhase -= frameCount
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+
+            if (segFill >= SAMPLE_RATE) {
+                val tail = segmentBuf.copyOf(segFill)
+                val cleaned = applySpectralNoiseGate(tail)
+                val (vec, voicedFrames) = computeMfccWithFrameCount(cleaned)
+                if (voicedFrames >= 6) {
+                    extractedVectors.add(vec)
+                }
+            }
+
+            require(extractedVectors.isNotEmpty()) {
+                "No clear voice speech detected in the audio file."
+            }
+
+            // Pick up to 11 evenly spread segments across the whole recording + 1 centroid vector
+            val selected = if (extractedVectors.size <= 11) {
+                extractedVectors.toMutableList()
+            } else {
+                val step = extractedVectors.size.toDouble() / 11.0
+                (0 until 11).map { k -> extractedVectors[(k * step).toInt().coerceIn(0, extractedVectors.lastIndex)] }.toMutableList()
+            }
+
+            // Compute normalized centroid of all voiced segments so long 10-15m voice stays rock-solid
+            val centroid = FloatArray(MFCC_COEFFS)
+            extractedVectors.forEach { v ->
+                for (i in centroid.indices) centroid[i] += v[i]
+            }
+            var normSq = 0f
+            for (v in centroid) normSq += v * v
+            val denom = sqrt(normSq).coerceAtLeast(1e-6f)
+            for (i in centroid.indices) centroid[i] /= denom
+            selected.add(centroid)
+
+            val durSec = ((durationUs / 1_000_000L).takeIf { it > 0 } ?: (totalDecodedSamples16k / SAMPLE_RATE)).toInt()
+            selected to durSec
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+            runCatching { pfd.close() }
         }
     }
 
@@ -480,7 +828,7 @@ class VoiceEngine(
         }
         stopWakeWordMonitor()
         scope.launch {
-            delay(120)
+            delay(100)
             _state.value = _state.value.copy(
                 isRecordingVoiceprint = true,
                 lastStatus = "Speak for 2 seconds to verify 100% Owner Voice Lock..."
@@ -498,7 +846,7 @@ class VoiceEngine(
                     lastStatus = if (passed) {
                         "Owner Voice Lock PASSED (${(bestSim * 100).toInt()}% match)."
                     } else {
-                        "Voice Lock REJECTED (${(bestSim * 100).toInt()}% < ${(VOICE_MATCH_THRESHOLD * 100).toInt()}%). Use 3-Layer Fail-Safe if sick/hoarse."
+                        "Voice Lock REJECTED (${(bestSim * 100).toInt()}% < ${(VOICE_MATCH_THRESHOLD * 100).toInt()}%)."
                     }
                 )
             }.onFailure { err ->
@@ -507,14 +855,15 @@ class VoiceEngine(
                     lastStatus = "Verification error: ${err.message}"
                 )
             }
-            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
+            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 400L)
         }
     }
 
     fun startHandsFreeListening(
         languageTag: String = "bn-BD",
         fromWakeMonitor: Boolean = false,
-        skipWakeWordCheck: Boolean = false
+        skipWakeWordCheck: Boolean = false,
+        fromConversationLoop: Boolean = false
     ) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             _state.value = _state.value.copy(lastStatus = "Grant Microphone permission in Health tab first.")
@@ -528,13 +877,13 @@ class VoiceEngine(
             _state.value = _state.value.copy(lastStatus = "Google Speech Recognition service unavailable on device.")
             return
         }
-        if (fromWakeMonitor && _state.value.isListeningSpeech) return
+        if ((fromWakeMonitor || fromConversationLoop) && _state.value.isListeningSpeech) return
 
         val hadWakeActive = wakeMonitorJob?.isActive == true
         stopWakeWordMonitor()
 
         scope.launch {
-            if (hadWakeActive) delay(120)
+            if (hadWakeActive) delay(80)
 
             requestTransientAudioFocus()
             if (_state.value.bluetoothScoConnected) {
@@ -543,16 +892,22 @@ class VoiceEngine(
                 disableBluetoothScoRouting()
             }
 
+            if (!fromWakeMonitor && !fromConversationLoop) {
+                playInstantAckChime()
+                consecutiveFollowUpMisses = 0
+            }
+
             speechRecognizer?.destroy()
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
                         _state.value = _state.value.copy(
                             isListeningSpeech = true,
-                            lastStatus = if (fromWakeMonitor && !skipWakeWordCheck) {
-                                "Voice detected — checking wake call..."
-                            } else {
-                                "Listening ($languageTag)..."
+                            isConversationActive = fromConversationLoop || skipWakeWordCheck,
+                            lastStatus = when {
+                                fromConversationLoop -> "শুনছি বস... (বলুন)"
+                                fromWakeMonitor && !skipWakeWordCheck -> "কথা শুনছি..."
+                                else -> "শুনছি ($languageTag)..."
                             }
                         )
                     }
@@ -565,16 +920,41 @@ class VoiceEngine(
                     }
 
                     override fun onError(error: Int) {
+                        _state.value = _state.value.copy(isListeningSpeech = false)
+                        abandonAudioFocus()
+
+                        if (fromConversationLoop &&
+                            (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                        ) {
+                            consecutiveFollowUpMisses++
+                            if (consecutiveFollowUpMisses < 1) {
+                                mainHandler.postDelayed({
+                                    startHandsFreeListening(
+                                        languageTag = languageTag,
+                                        fromWakeMonitor = true,
+                                        skipWakeWordCheck = true,
+                                        fromConversationLoop = true
+                                    )
+                                }, 350L)
+                                return
+                            }
+                            _state.value = _state.value.copy(
+                                isConversationActive = false,
+                                lastStatus = "Standby — ডাকলে আবার সাড়া দেব (Owner Voice Lock)"
+                            )
+                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 450L)
+                            return
+                        }
+
                         _state.value = _state.value.copy(
-                            isListeningSpeech = false,
+                            isConversationActive = false,
                             lastStatus = if (fromWakeMonitor && !skipWakeWordCheck) {
-                                "Wake Monitor listening (Phone Mic)..."
+                                "Wake Standby — call 'Claw' / 'হ্যালো' / 'শুনছো'"
                             } else {
                                 "SpeechRecognizer error code $error"
                             }
                         )
-                        abandonAudioFocus()
-                        val cooldownMs = if (fromWakeMonitor && !skipWakeWordCheck) 3_000L else 1_200L
+                        val cooldownMs = if (fromWakeMonitor && !skipWakeWordCheck) 900L else 600L
                         mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, cooldownMs)
                     }
 
@@ -596,23 +976,32 @@ class VoiceEngine(
 
                         if (fromWakeMonitor && !skipWakeWordCheck) {
                             val matchedWake = matches.firstOrNull { containsWakeWord(memoryManager.normalizeBanglish(it)) }
-                            if (matchedWake == null) {
+                            val enrolled = loadVoiceprints()
+                            // If owner voiceprint already passed on audio DSP, allow direct command even without strict wake prefix, OR check wake phrase when unlocked
+                            val acceptDirectly = _state.value.voiceLockEnabled && enrolled.isNotEmpty() && _state.value.lastVoiceLockPassed == true
+                            if (matchedWake == null && !acceptDirectly) {
                                 _state.value = _state.value.copy(
-                                    lastStatus = "Ignored background speech (no wake word)."
+                                    lastStatus = "Ignored speech without wake word."
                                 )
-                                mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 2_500L)
+                                mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
                                 return
                             }
-                            val cleanedCommand = stripWakeWords(memoryManager.normalizeBanglish(matchedWake))
+                            val baseText = matchedWake ?: raw
+                            val cleanedCommand = stripWakeWords(memoryManager.normalizeBanglish(baseText))
+                            consecutiveFollowUpMisses = 0
+                            _state.value = _state.value.copy(isConversationActive = true)
                             if (cleanedCommand.isBlank()) {
                                 speak("হ্যাঁ বস, বলুন!", autoListenAfterSpeak = true)
                             } else {
-                                onRecognizedCommandCallback?.invoke(cleanedCommand)
+                                onRecognizedCommandCallback?.invoke(cleanedCommand, _state.value.continuousConversationEnabled)
                             }
                         } else if (normalized.isNotBlank()) {
-                            onRecognizedCommandCallback?.invoke(normalized)
+                            consecutiveFollowUpMisses = 0
+                            _state.value = _state.value.copy(isConversationActive = true)
+                            onRecognizedCommandCallback?.invoke(normalized, _state.value.continuousConversationEnabled)
                         } else {
-                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 1_200L)
+                            _state.value = _state.value.copy(isConversationActive = false)
+                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 500L)
                         }
                     }
 
@@ -631,8 +1020,12 @@ class VoiceEngine(
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1600L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1300L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 2200L)
             }
             speechRecognizer?.startListening(intent)
         }
@@ -648,14 +1041,22 @@ class VoiceEngine(
     }
 
     fun speak(text: String, autoListenAfterSpeak: Boolean = false) {
+        val shouldContinue = autoListenAfterSpeak && _state.value.continuousConversationEnabled
         if (!ttsReady || text.isBlank()) {
-            if (autoListenAfterSpeak) {
-                startHandsFreeListening("bn-BD", fromWakeMonitor = true, skipWakeWordCheck = true)
+            if (shouldContinue) {
+                startHandsFreeListening(
+                    languageTag = "bn-BD",
+                    fromWakeMonitor = true,
+                    skipWakeWordCheck = true,
+                    fromConversationLoop = true
+                )
+            } else {
+                mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 450L)
             }
             return
         }
         stopWakeWordMonitor()
-        pendingAutoListenAfterSpeak = autoListenAfterSpeak
+        pendingAutoListenAfterSpeak = shouldContinue
         val hasBengali = text.any { it in '\u0980'..'\u09FF' }
         val targetLocale = if (hasBengali) Locale.forLanguageTag("bn-BD") else Locale.US
         tts?.language = targetLocale
@@ -672,6 +1073,7 @@ class VoiceEngine(
 
     fun interruptAllVoice() {
         pendingAutoListenAfterSpeak = false
+        consecutiveFollowUpMisses = 0
         activeVoiceJob?.cancel()
         speechRecognizer?.stopListening()
         speechRecognizer?.cancel()
@@ -680,9 +1082,10 @@ class VoiceEngine(
         _state.value = _state.value.copy(
             isListeningSpeech = false,
             isSpeaking = false,
+            isConversationActive = false,
             lastStatus = "Stopped immediately by owner."
         )
-        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 1000L)
+        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
     }
 
     private fun containsWakeWord(text: String): Boolean {
@@ -758,7 +1161,7 @@ class VoiceEngine(
                     if (reply.isNotEmpty()) {
                         mainHandler.post {
                             _state.value = _state.value.copy(lastTranscript = reply)
-                            speak(reply)
+                            speak(reply, autoListenAfterSpeak = true)
                         }
                     }
                 }
@@ -798,9 +1201,9 @@ class VoiceEngine(
     }
 
     private fun isInterruptPhrase(text: String): Boolean {
-        val lower = text.lowercase(Locale.US)
-        return lower == "stop" || lower == "cancel" || lower == "thamo" ||
-            lower.contains("stop ") || text.contains("থামো")
+        val lower = text.lowercase(Locale.US).trim()
+        return lower == "stop" || lower == "cancel" || lower == "thamo" || lower == "bye" ||
+            lower.contains("stop listening") || text.contains("থামো") || text.contains("চুপ")
     }
 
     private fun requestTransientAudioFocus() {
@@ -860,9 +1263,9 @@ class VoiceEngine(
             }
             recorder.stop()
 
-            // Layer 3: On-device spectral energy noise gate & pre-emphasis DSP
             val cleaned = applySpectralNoiseGate(captured)
-            val mfcc = computeMfccSignature(cleaned)
+            val (mfcc, frames) = computeMfccWithFrameCount(cleaned)
+            require(frames >= 6) { "No clear speech detected — please speak closer to the mic." }
             Triple(mfcc, nsAvail, aecAvail)
         } finally {
             ns?.release()
@@ -890,10 +1293,14 @@ class VoiceEngine(
         return out
     }
 
-    private fun computeMfccSignature(signal: FloatArray): FloatArray {
+    /**
+     * Computes speaker vocal-tract MFCC signature using cepstral coefficients c[1..MFCC_COEFFS]
+     * (excluding c[0] DC log-energy so loudness doesn't falsely match strangers).
+     */
+    private fun computeMfccWithFrameCount(signal: FloatArray): Pair<FloatArray, Int> {
         val frameSize = 512
         val hop = 256
-        val melBands = 20
+        val melBands = 22
         val acc = FloatArray(MFCC_COEFFS)
         var frames = 0
         val hamming = FloatArray(frameSize) { n ->
@@ -910,18 +1317,18 @@ class VoiceEngine(
                 real[i] = v
                 frameEnergy += v * v
             }
-            if (frameEnergy > 0.01) {
+            if (frameEnergy > 0.004) {
                 fftRadix2(real, imag)
                 val mag = DoubleArray(frameSize / 2 + 1) { k ->
                     real[k] * real[k] + imag[k] * imag[k]
                 }
                 val melEnergies = computeMelFilterbank(mag, melBands)
-                for (c in 0 until MFCC_COEFFS) {
+                for (c in 1..MFCC_COEFFS) {
                     var sum = 0.0
                     for (m in 0 until melBands) {
                         sum += ln(melEnergies[m] + 1e-6) * cos(PI * c * (m + 0.5) / melBands)
                     }
-                    acc[c] += sum.toFloat()
+                    acc[c - 1] += sum.toFloat()
                 }
                 frames++
             }
@@ -931,11 +1338,10 @@ class VoiceEngine(
         if (frames > 0) {
             for (c in acc.indices) acc[c] /= frames.toFloat()
         }
-        // L2 normalize for cosine similarity
         var norm = 0f
         for (v in acc) norm += v * v
         val denom = sqrt(norm).coerceAtLeast(1e-6f)
-        return FloatArray(acc.size) { i -> acc[i] / denom }
+        return FloatArray(acc.size) { i -> acc[i] / denom } to frames
     }
 
     private fun computeMelFilterbank(powerSpec: DoubleArray, numBands: Int): DoubleArray {
