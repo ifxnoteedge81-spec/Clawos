@@ -1,0 +1,648 @@
+package com.example.ui.screens
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
+import com.example.core.AIProviderConfig
+import com.example.core.CrashRecord
+import com.example.core.OwnerVaultProfile
+import com.example.core.ProviderTier
+import com.example.ota.OtaStatus
+import com.example.ui.theme.AmberSecondary
+import com.example.ui.theme.CrimsonError
+import com.example.ui.theme.CyanPrimary
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.MonoFontFamily
+
+@Composable
+fun SettingsProvidersScreen(
+    providers: List<AIProviderConfig>,
+    profile: OwnerVaultProfile,
+    githubTokenInitial: String,
+    otaStatus: OtaStatus,
+    crashes: List<CrashRecord>,
+    getApiKey: (String) -> String,
+    getLatestCrashText: () -> String,
+    onUpsertProvider: (AIProviderConfig, String?) -> Unit,
+    onAddCustomProvider: (String, String, String, ProviderTier, String) -> Unit,
+    onDeleteCustomProvider: (String) -> Unit,
+    onUpdateProfile: (OwnerVaultProfile, String?) -> Unit,
+    onCheckOta: () -> Unit,
+    onDownloadOta: (OtaStatus.UpdateAvailable) -> Unit,
+    onInstallOta: (OtaStatus.ReadyToInstall) -> Unit,
+    onClearCrashes: () -> Unit
+) {
+    val context = LocalContext.current
+
+    var editingProvider by remember { mutableStateOf<AIProviderConfig?>(null) }
+    var showAddCustom by remember { mutableStateOf(false) }
+    var showCrashDialog by remember { mutableStateOf(false) }
+
+    var ownerName by remember(profile) { mutableStateOf(profile.ownerName) }
+    var emergencyPin by remember(profile) { mutableStateOf(profile.emergencyPin) }
+    var shippingAddress by remember(profile) { mutableStateOf(profile.shippingAddress) }
+    var fiverrBio by remember(profile) { mutableStateOf(profile.fiverrBio) }
+    var dailyBudgetText by remember(profile) { mutableStateOf(profile.dailyTokenBudget.toString()) }
+    var githubRepo by remember(profile) { mutableStateOf(profile.githubRepo) }
+    var githubToken by remember(githubTokenInitial) { mutableStateOf(githubTokenInitial) }
+    var mobileGuard by remember(profile) { mutableStateOf(profile.mobileDataGuardEnabled) }
+    var forcedOffline by remember(profile) { mutableStateOf(profile.offlineModeForced) }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "AI Router & Vault Settings",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = CyanPrimary
+                    )
+                    Text(
+                        text = "Free-tier providers auto-run first; Paid providers trigger only on 429/exhaustion.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // OTA Updater Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = CyanPrimary)
+                        Text(
+                            text = "In-Place GitHub OTA Updater (v${BuildConfig.VERSION_NAME})",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    OutlinedTextField(
+                        value = githubRepo,
+                        onValueChange = { githubRepo = it },
+                        label = { Text("GitHub Repo (owner/repo)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("github_repo_input")
+                    )
+                    OutlinedTextField(
+                        value = githubToken,
+                        onValueChange = { githubToken = it },
+                        label = { Text("Private Repo Token (optional)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    when (otaStatus) {
+                        is OtaStatus.Idle -> Unit
+                        is OtaStatus.Checking -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        is OtaStatus.UpToDate -> Text(
+                            text = "Up to date (${otaStatus.currentVersion}).",
+                            color = EmeraldSuccess,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        is OtaStatus.UpdateAvailable -> {
+                            Text(
+                                text = "Update v${otaStatus.remoteVersion} available (${otaStatus.assetSizeBytes / 1024} KB)",
+                                color = AmberSecondary,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(otaStatus.releaseNotes, style = MaterialTheme.typography.bodyMedium)
+                            Button(onClick = { onDownloadOta(otaStatus) }) {
+                                Text("Download APK")
+                            }
+                        }
+                        is OtaStatus.Downloading -> {
+                            Text("Downloading APK: ${otaStatus.progressPercent}%", style = MaterialTheme.typography.labelLarge)
+                            LinearProgressIndicator(
+                                progress = { otaStatus.progressPercent / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        is OtaStatus.ReadyToInstall -> {
+                            Button(onClick = { onInstallOta(otaStatus) }) {
+                                Text("Install v${otaStatus.remoteVersion} In-Place")
+                            }
+                        }
+                        is OtaStatus.Error -> Text(
+                            text = otaStatus.message,
+                            color = CrimsonError,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateProfile(
+                                    profile.copy(githubRepo = githubRepo.trim()),
+                                    githubToken
+                                )
+                            }
+                        ) {
+                            Text("Save Repo")
+                        }
+                        Button(
+                            onClick = {
+                                onUpdateProfile(
+                                    profile.copy(githubRepo = githubRepo.trim()),
+                                    githubToken
+                                )
+                                onCheckOta()
+                            },
+                            modifier = Modifier.testTag("check_ota_button")
+                        ) {
+                            Text("Check OTA Update")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Owner Vault & Guards
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "OWNER VAULT & COST GUARDS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanPrimary
+                    )
+                    OutlinedTextField(
+                        value = ownerName,
+                        onValueChange = { ownerName = it },
+                        label = { Text("Owner Display Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = emergencyPin,
+                        onValueChange = { emergencyPin = it },
+                        label = { Text("Emergency PIN (for Vault/Lock)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = shippingAddress,
+                        onValueChange = { shippingAddress = it },
+                        label = { Text("Shipping Address (for Checkout Autofill)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = fiverrBio,
+                        onValueChange = { fiverrBio = it },
+                        label = { Text("Fiverr / Creator Profile Notes") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = dailyBudgetText,
+                        onValueChange = { dailyBudgetText = it.filter(Char::isDigit) },
+                        label = { Text("Daily API Token Budget") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Mobile Data Guard (Warn heavy calls off Wi-Fi)")
+                        Switch(checked = mobileGuard, onCheckedChange = { mobileGuard = it })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Force Offline Basic Mode")
+                        Switch(checked = forcedOffline, onCheckedChange = { forcedOffline = it })
+                    }
+                    Button(
+                        onClick = {
+                            onUpdateProfile(
+                                profile.copy(
+                                    ownerName = ownerName.ifBlank { "Boss" },
+                                    emergencyPin = emergencyPin.ifBlank { "2580" },
+                                    shippingAddress = shippingAddress,
+                                    fiverrBio = fiverrBio,
+                                    dailyTokenBudget = dailyBudgetText.toIntOrNull()?.coerceAtLeast(1000) ?: 150_000,
+                                    mobileDataGuardEnabled = mobileGuard,
+                                    offlineModeForced = forcedOffline,
+                                    githubRepo = githubRepo.trim()
+                                ),
+                                githubToken
+                            )
+                        },
+                        modifier = Modifier.testTag("save_vault_profile_button")
+                    ) {
+                        Text("Save Encrypted Vault Profile")
+                    }
+                }
+            }
+        }
+
+        // Providers Header
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "AI Providers (${providers.size})",
+                    style = MaterialTheme.typography.titleLarge
+                )
+                OutlinedButton(
+                    onClick = { showAddCustom = true },
+                    modifier = Modifier.testTag("add_custom_provider_button")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Custom AI")
+                }
+            }
+        }
+
+        items(providers, key = { it.id }) { provider ->
+            val hasKey = getApiKey(provider.id).isNotBlank()
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(provider.name, style = MaterialTheme.typography.titleMedium)
+                            Surface(
+                                color = if (provider.tier == ProviderTier.FREE) {
+                                    MaterialTheme.colorScheme.tertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = provider.tier.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (provider.tier == ProviderTier.FREE) EmeraldSuccess else AmberSecondary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${provider.modelName} • P${provider.priority} • ${if (hasKey) "API Key Encrypted" else "No Key Set"}",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasKey) CyanPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (provider.isCustom) {
+                        IconButton(onClick = { onDeleteCustomProvider(provider.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete custom provider", tint = CrimsonError)
+                        }
+                    }
+                    OutlinedButton(onClick = { editingProvider = provider }) {
+                        Text("Edit")
+                    }
+                }
+            }
+        }
+
+        // Crash Catcher Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.BugReport,
+                            contentDescription = "Crash viewer",
+                            tint = if (crashes.isEmpty()) EmeraldSuccess else CrimsonError
+                        )
+                        Column {
+                            Text("CrashCatcher Diagnostics", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "${crashes.size} recorded crash logs",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { showCrashDialog = true },
+                        modifier = Modifier.testTag("open_crash_viewer_button")
+                    ) {
+                        Text("View Logs")
+                    }
+                }
+            }
+        }
+    }
+
+    if (editingProvider != null) {
+        val current = editingProvider!!
+        var modelName by remember(current) { mutableStateOf(current.modelName) }
+        var baseUrl by remember(current) { mutableStateOf(current.baseUrl) }
+        var apiKey by remember(current) { mutableStateOf(getApiKey(current.id)) }
+        var tier by remember(current) { mutableStateOf(current.tier) }
+        var enabled by remember(current) { mutableStateOf(current.enabled) }
+        var priorityText by remember(current) { mutableStateOf(current.priority.toString()) }
+
+        AlertDialog(
+            onDismissRequest = { editingProvider = null },
+            title = { Text(current.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text("Base URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = modelName,
+                        onValueChange = { modelName = it },
+                        label = { Text("Model Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("API Key (Encrypted in Keystore)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = priorityText,
+                        onValueChange = { priorityText = it.filter(Char::isDigit) },
+                        label = { Text("Priority (lower runs first)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = tier == ProviderTier.FREE,
+                            onClick = { tier = ProviderTier.FREE },
+                            label = { Text("FREE Tier") }
+                        )
+                        FilterChip(
+                            selected = tier == ProviderTier.PAID,
+                            onClick = { tier = ProviderTier.PAID },
+                            label = { Text("PAID Tier") }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Enabled in Router")
+                        Switch(checked = enabled, onCheckedChange = { enabled = it })
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onUpsertProvider(
+                        current.copy(
+                            baseUrl = baseUrl.trim(),
+                            modelName = modelName.trim(),
+                            tier = tier,
+                            enabled = enabled,
+                            priority = priorityText.toIntOrNull() ?: current.priority
+                        ),
+                        apiKey
+                    )
+                    editingProvider = null
+                }) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingProvider = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showAddCustom) {
+        var name by remember { mutableStateOf("") }
+        var baseUrl by remember { mutableStateOf("https://") }
+        var modelName by remember { mutableStateOf("") }
+        var apiKey by remember { mutableStateOf("") }
+        var tier by remember { mutableStateOf(ProviderTier.FREE) }
+
+        AlertDialog(
+            onDismissRequest = { showAddCustom = false },
+            title = { Text("Add Custom OpenAI-Compatible AI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Provider Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text("Base URL (ending in /v1)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = modelName,
+                        onValueChange = { modelName = it },
+                        label = { Text("Model ID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("API Key") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = tier == ProviderTier.FREE,
+                            onClick = { tier = ProviderTier.FREE },
+                            label = { Text("FREE") }
+                        )
+                        FilterChip(
+                            selected = tier == ProviderTier.PAID,
+                            onClick = { tier = ProviderTier.PAID },
+                            label = { Text("PAID") }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = name.isNotBlank() && baseUrl.startsWith("http") && modelName.isNotBlank(),
+                    onClick = {
+                        onAddCustomProvider(name, baseUrl, modelName, tier, apiKey)
+                        showAddCustom = false
+                    }
+                ) {
+                    Text("Add Provider")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddCustom = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showCrashDialog) {
+        val latest = getLatestCrashText()
+        AlertDialog(
+            onDismissRequest = { showCrashDialog = false },
+            title = { Text("CrashCatcher Log Viewer") },
+            text = {
+                OutlinedTextField(
+                    value = latest,
+                    onValueChange = {},
+                    readOnly = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 340.dp)
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("ClawOS Crash Log", latest))
+                    Toast.makeText(context, "Crash log copied", Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Copy")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        onClearCrashes()
+                        showCrashDialog = false
+                    }) {
+                        Text("Clear")
+                    }
+                    TextButton(onClick = { showCrashDialog = false }) {
+                        Text("Close")
+                    }
+                }
+            }
+        )
+    }
+}

@@ -1,0 +1,564 @@
+package com.example.ui
+
+import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.AppContainer
+import com.example.ai.AgentExecutionResult
+import com.example.ai.NetworkStatus
+import com.example.core.AIProviderConfig
+import com.example.core.CrashRecord
+import com.example.core.OwnerVaultProfile
+import com.example.core.ProviderProtocol
+import com.example.core.ProviderTier
+import com.example.data.ActivityLogEntity
+import com.example.data.TranscriptEntity
+import com.example.memory.ContactMatch
+import com.example.memory.MemoryFilesSnapshot
+import com.example.memory.PendingDisambiguation
+import android.webkit.WebView
+import androidx.camera.view.PreviewView
+import androidx.lifecycle.LifecycleOwner
+import com.example.accessibility.AccessibilityStatus
+import com.example.accessibility.AgentAccessibilityService
+import com.example.browser.WebAgentState
+import com.example.comms.CallOrchestratorState
+import com.example.comms.ClawNotificationListenerService
+import com.example.comms.VoipConfig
+import com.example.ota.OtaStatus
+import com.example.security.AntiTheftState
+import com.example.sensors.DeviceHealthSnapshot
+import com.example.service.AgentForegroundService
+import com.example.service.HeartbeatStatus
+import com.example.skills.SkillPlaybook
+import com.example.vision.CameraVisionState
+import com.example.voice.VoiceEngineState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class PermissionChecklistItem(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val isGranted: Boolean,
+    val runtimePermission: String? = null,
+    val specialIntentType: SpecialPermissionType? = null
+)
+
+enum class SpecialPermissionType {
+    INSTALL_UNKNOWN_APPS,
+    IGNORE_BATTERY_OPTIMIZATION,
+    WRITE_SETTINGS,
+    DND_ACCESS,
+    ALL_FILES_ACCESS
+}
+
+class MainViewModel(
+    private val context: Context,
+    private val container: AppContainer
+) : ViewModel() {
+
+    val providers: StateFlow<List<AIProviderConfig>> = container.vaultManager.providers
+    val profile: StateFlow<OwnerVaultProfile> = container.vaultManager.profile
+    val dailyTokensUsed: StateFlow<Int> = container.vaultManager.dailyTokensUsed
+    val lastActiveRoute: StateFlow<String> = container.aiRouterManager.lastActiveRoute
+    val health: StateFlow<DeviceHealthSnapshot> = container.sensorHealthManager.health
+    val memorySnapshot: StateFlow<MemoryFilesSnapshot> = container.memoryManager.snapshot
+    val skills: StateFlow<List<SkillPlaybook>> = container.skillManager.skills
+    val otaStatus: StateFlow<OtaStatus> = container.updateManager.status
+    val crashes: StateFlow<List<CrashRecord>> = container.crashCatcher.crashes
+    val voiceState: StateFlow<VoiceEngineState> = container.voiceEngine.state
+    val accessibilityStatus: StateFlow<AccessibilityStatus> = AgentAccessibilityService.status
+    val cameraState: StateFlow<CameraVisionState> = container.cameraVisionManager.state
+    val webState: StateFlow<WebAgentState> = container.stealthWebViewManager.state
+    val callState: StateFlow<CallOrchestratorState> = container.callOrchestrator.state
+    val notifListenerConnected: StateFlow<Boolean> = ClawNotificationListenerService.isConnected
+    val heartbeatStatus: StateFlow<HeartbeatStatus> = AgentForegroundService.status
+    val antiTheftState: StateFlow<AntiTheftState> = container.remoteCommandService.state
+
+    val transcripts: StateFlow<List<TranscriptEntity>> = container.memoryManager.recentTranscripts
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activities: StateFlow<List<ActivityLogEntity>> = container.memoryManager.recentActivities
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _isExecuting = MutableStateFlow(false)
+    val isExecuting: StateFlow<Boolean> = _isExecuting.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _pendingDisambiguation = MutableStateFlow<PendingDisambiguation?>(null)
+    val pendingDisambiguation: StateFlow<PendingDisambiguation?> = _pendingDisambiguation.asStateFlow()
+
+    private val _mobileGuardPrompt = MutableStateFlow<Pair<String, String>?>(null)
+    val mobileGuardPrompt: StateFlow<Pair<String, String>?> = _mobileGuardPrompt.asStateFlow()
+
+    private val _networkStatus = MutableStateFlow(container.aiRouterManager.getNetworkStatus())
+    val networkStatus: StateFlow<NetworkStatus> = _networkStatus.asStateFlow()
+
+    private val _permissionChecklist = MutableStateFlow<List<PermissionChecklistItem>>(emptyList())
+    val permissionChecklist: StateFlow<List<PermissionChecklistItem>> = _permissionChecklist.asStateFlow()
+
+    private val _restrictedGuideAck = MutableStateFlow(container.vaultManager.isRestrictedSettingsAcknowledged())
+    val restrictedGuideAck: StateFlow<Boolean> = _restrictedGuideAck.asStateFlow()
+
+    private val _xosGuideAck = MutableStateFlow(container.vaultManager.isXosGuideAcknowledged())
+    val xosGuideAck: StateFlow<Boolean> = _xosGuideAck.asStateFlow()
+
+    init {
+        refreshSystemAndPermissions()
+        container.voiceEngine.setOnRecognizedCommandListener { spoken ->
+            handleSpokenCommand(spoken)
+        }
+    }
+
+    fun startSensors() = container.sensorHealthManager.startMonitoring()
+    fun stopSensors() = container.sensorHealthManager.stopMonitoring()
+
+    fun refreshSystemAndPermissions() {
+        container.sensorHealthManager.refreshSystemSnapshot()
+        _networkStatus.value = container.aiRouterManager.getNetworkStatus()
+        _permissionChecklist.value = buildChecklist()
+    }
+
+    private fun buildChecklist(): List<PermissionChecklistItem> {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val batteryExempt = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        val dndGranted = nm?.isNotificationPolicyAccessGranted ?: false
+        val allFilesGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+        val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            hasRuntime(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
+        }
+        val btConnectGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            hasRuntime(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            true
+        }
+        val activityRecGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            hasRuntime(Manifest.permission.ACTIVITY_RECOGNITION)
+        } else {
+            true
+        }
+
+        return listOf(
+            PermissionChecklistItem(
+                id = "notif",
+                title = "Notifications (API 33+)",
+                subtitle = "Required for 24/7 Heartbeat, OTA alerts, and Handover prompts",
+                isGranted = notifGranted,
+                runtimePermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.POST_NOTIFICATIONS
+                } else null
+            ),
+            PermissionChecklistItem(
+                id = "contacts",
+                title = "Contacts Read",
+                subtitle = "Smart disambiguation & MEMORY.md relation learning",
+                isGranted = hasRuntime(Manifest.permission.READ_CONTACTS),
+                runtimePermission = Manifest.permission.READ_CONTACTS
+            ),
+            PermissionChecklistItem(
+                id = "phone",
+                title = "Phone Calls & State",
+                subtitle = "Hands-free dialing & Smart Call Announcer (Phase 3)",
+                isGranted = hasRuntime(Manifest.permission.CALL_PHONE) && hasRuntime(Manifest.permission.READ_PHONE_STATE),
+                runtimePermission = Manifest.permission.CALL_PHONE
+            ),
+            PermissionChecklistItem(
+                id = "audio",
+                title = "Microphone & Bluetooth Audio",
+                subtitle = "3-Layer AI ENC voice engine & neckband SCO (Phase 2)",
+                isGranted = hasRuntime(Manifest.permission.RECORD_AUDIO) && btConnectGranted,
+                runtimePermission = Manifest.permission.RECORD_AUDIO
+            ),
+            PermissionChecklistItem(
+                id = "camera",
+                title = "Camera & Activity Recognition",
+                subtitle = "Face unlock fail-safe, Vision Eye, and motion guard",
+                isGranted = hasRuntime(Manifest.permission.CAMERA) && activityRecGranted,
+                runtimePermission = Manifest.permission.CAMERA
+            ),
+            PermissionChecklistItem(
+                id = "battery",
+                title = "Ignore Battery Optimizations",
+                subtitle = "Prevents Infinix XOS from killing ClawOS background services",
+                isGranted = batteryExempt,
+                specialIntentType = SpecialPermissionType.IGNORE_BATTERY_OPTIMIZATION
+            ),
+            PermissionChecklistItem(
+                id = "ota_install",
+                title = "Install Unknown Apps (OTA)",
+                subtitle = "Enables 1-tap in-place APK updates from GitHub Releases",
+                isGranted = container.updateManager.canRequestPackageInstalls(),
+                specialIntentType = SpecialPermissionType.INSTALL_UNKNOWN_APPS
+            ),
+            PermissionChecklistItem(
+                id = "write_settings",
+                title = "Modify System Settings",
+                subtitle = "Allows OLED Idle Black Screen brightness control (1–5%)",
+                isGranted = Settings.System.canWrite(context),
+                specialIntentType = SpecialPermissionType.WRITE_SETTINGS
+            ),
+            PermissionChecklistItem(
+                id = "dnd",
+                title = "Do Not Disturb Policy Access",
+                subtitle = "Mutes ringtone immediately during Smart Call Announcement",
+                isGranted = dndGranted,
+                specialIntentType = SpecialPermissionType.DND_ACCESS
+            ),
+            PermissionChecklistItem(
+                id = "storage",
+                title = "All Files Access (MANAGE_EXTERNAL_STORAGE)",
+                subtitle = "Reads CapCut, AutoCAD, DCIM, and Downloads folders",
+                isGranted = allFilesGranted,
+                specialIntentType = SpecialPermissionType.ALL_FILES_ACCESS
+            )
+        )
+    }
+
+    private fun hasRuntime(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun sendCommand(text: String, requireVision: Boolean = false, bypassMobileGuard: Boolean = false) {
+        if (text.isBlank() || _isExecuting.value) return
+        viewModelScope.launch {
+            _isExecuting.value = true
+            _statusBanner.value = null
+            _networkStatus.value = container.aiRouterManager.getNetworkStatus()
+            try {
+                when (val result = container.aiRouterManager.processOwnerCommand(
+                    rawInput = text,
+                    requireVision = requireVision,
+                    bypassMobileDataGuardOnce = bypassMobileGuard
+                )) {
+                    is AgentExecutionResult.Success -> {
+                        _mobileGuardPrompt.value = null
+                    }
+                    is AgentExecutionResult.NeedsDisambiguation -> {
+                        _pendingDisambiguation.value = result.disambiguation
+                        _statusBanner.value = result.promptMessage
+                    }
+                    is AgentExecutionResult.BlockedByGuard -> {
+                        if (result.canOverrideOnce) {
+                            _mobileGuardPrompt.value = text to result.reason
+                        } else {
+                            _statusBanner.value = result.reason
+                        }
+                    }
+                }
+            } finally {
+                _isExecuting.value = false
+            }
+        }
+    }
+
+    fun confirmDisambiguation(candidate: ContactMatch, permanentRelationLabel: String?) {
+        val pending = _pendingDisambiguation.value ?: return
+        viewModelScope.launch {
+            _isExecuting.value = true
+            try {
+                val res = container.aiRouterManager.resolveDisambiguationSelection(
+                    pending = pending,
+                    chosen = candidate,
+                    saveRelationLabel = permanentRelationLabel
+                )
+                if (res is AgentExecutionResult.Success) {
+                    _statusBanner.value = res.replyText
+                }
+            } finally {
+                _pendingDisambiguation.value = null
+                _isExecuting.value = false
+            }
+        }
+    }
+
+    fun dismissDisambiguation() {
+        _pendingDisambiguation.value = null
+    }
+
+    fun dismissMobileGuardPrompt() {
+        _mobileGuardPrompt.value = null
+    }
+
+    fun clearStatusBanner() {
+        _statusBanner.value = null
+    }
+
+    fun saveMarkdown(fileName: String, content: String) {
+        viewModelScope.launch {
+            container.memoryManager.saveMarkdownFile(fileName, content)
+            _statusBanner.value = "Saved $fileName"
+        }
+    }
+
+    fun forceCompactHistory() {
+        viewModelScope.launch {
+            val msg = container.memoryManager.forceCompactHistory()
+            _statusBanner.value = msg
+        }
+    }
+
+    fun saveSkill(id: String, markdown: String) {
+        viewModelScope.launch {
+            container.skillManager.saveSkill(id, markdown)
+            _statusBanner.value = "Saved SKILL.md for $id"
+        }
+    }
+
+    fun getApiKey(providerId: String): String = container.vaultManager.getApiKey(providerId)
+
+    fun upsertProvider(config: AIProviderConfig, apiKey: String?) {
+        container.vaultManager.upsertProvider(config, apiKey)
+        _statusBanner.value = "Saved ${config.name}"
+    }
+
+    fun addCustomProvider(
+        name: String,
+        baseUrl: String,
+        modelName: String,
+        tier: ProviderTier,
+        apiKey: String
+    ) {
+        val cleanId = "custom_${System.currentTimeMillis()}"
+        val cfg = AIProviderConfig(
+            id = cleanId,
+            name = name.ifBlank { "Custom Endpoint" },
+            baseUrl = baseUrl.trim(),
+            modelName = modelName.trim(),
+            tier = tier,
+            protocol = ProviderProtocol.OPENAI_COMPAT,
+            enabled = true,
+            priority = if (tier == ProviderTier.FREE) 8 else 30,
+            isCustom = true
+        )
+        container.vaultManager.upsertProvider(cfg, apiKey)
+        _statusBanner.value = "Added custom provider ${cfg.name}"
+    }
+
+    fun deleteCustomProvider(providerId: String) {
+        container.vaultManager.deleteCustomProvider(providerId)
+    }
+
+    fun updateProfile(newProfile: OwnerVaultProfile, githubToken: String? = null) {
+        container.vaultManager.updateProfile(newProfile)
+        if (githubToken != null) {
+            container.vaultManager.setGithubToken(githubToken)
+        }
+        _statusBanner.value = "Vault profile updated."
+    }
+
+    fun getGithubToken(): String = container.vaultManager.getGithubToken()
+
+    fun setRestrictedGuideAcknowledged(ack: Boolean) {
+        container.vaultManager.setRestrictedSettingsAcknowledged(ack)
+        _restrictedGuideAck.value = ack
+    }
+
+    fun setXosGuideAcknowledged(ack: Boolean) {
+        container.vaultManager.setXosGuideAcknowledged(ack)
+        _xosGuideAck.value = ack
+    }
+
+    fun checkOtaUpdate() {
+        viewModelScope.launch {
+            container.updateManager.checkForUpdate()
+        }
+    }
+
+    fun downloadOtaUpdate(update: OtaStatus.UpdateAvailable) {
+        viewModelScope.launch {
+            container.updateManager.downloadUpdate(update)
+        }
+    }
+
+    fun installOtaUpdate(ready: OtaStatus.ReadyToInstall) {
+        container.updateManager.launchInPlaceInstaller(ready.apkFile)
+            .onFailure { _statusBanner.value = it.message }
+    }
+
+    fun exportBackup(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            container.vaultManager.exportEncryptedBackup(uri, passphrase)
+                .onSuccess { bytes -> _statusBanner.value = "Encrypted backup exported ($bytes bytes)." }
+                .onFailure { err -> _statusBanner.value = "Backup export failed: ${err.message}" }
+        }
+    }
+
+    fun importBackup(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            container.vaultManager.importEncryptedBackup(uri, passphrase)
+                .onSuccess { files ->
+                    container.memoryManager.refreshSnapshotSync()
+                    container.skillManager.reloadSkills()
+                    _statusBanner.value = "Restored $files encrypted items from backup."
+                }
+                .onFailure { err -> _statusBanner.value = "Backup restore failed: ${err.message}" }
+        }
+    }
+
+    fun getLatestCrashText(): String = container.crashCatcher.getLatestCrashReportText()
+    fun clearCrashes() = container.crashCatcher.clearAllCrashes()
+
+    // Phase 2 & 3 Organ Actions
+    private fun handleSpokenCommand(spoken: String) {
+        val lower = spoken.lowercase()
+        val activeCall = container.callOrchestrator.state.value.activeIncomingCall
+        if (activeCall != null) {
+            when {
+                lower == "yes" || lower.contains("receive") || spoken.contains("ANSWER_CALL") || spoken.contains("রিসিভ") -> {
+                    container.callOrchestrator.answerActiveCall()
+                    return
+                }
+                lower == "no" || lower.contains("busy") || spoken.contains("DECLINE_BUSY") || spoken.contains("ব্যস্ত") -> {
+                    container.callOrchestrator.declineAndAutoReplyBusy()
+                    return
+                }
+            }
+        }
+        when {
+            lower == "done" || lower.contains("baki") || spoken.contains("DONE") -> {
+                container.stealthWebViewManager.resumeAfterHumanHandover()
+                container.voiceEngine.speak("Resuming your browser task now.")
+            }
+            lower.contains("take my selfie") -> {
+                container.cameraVisionManager.takeHandsFreeSelfieWithCountdown()
+            }
+            lower.contains("pocket lock") -> {
+                AgentAccessibilityService.instance?.enablePocketTouchLock(idleOledDim = false)
+            }
+            else -> {
+                viewModelScope.launch {
+                    val res = container.aiRouterManager.processOwnerCommand(spoken)
+                    if (res is AgentExecutionResult.Success) {
+                        container.voiceEngine.speak(res.replyText.take(220))
+                    } else if (res is AgentExecutionResult.NeedsDisambiguation) {
+                        _pendingDisambiguation.value = res.disambiguation
+                        container.voiceEngine.speak(res.promptMessage)
+                    }
+                }
+            }
+        }
+    }
+
+    fun enrollVoice(env: String) = container.voiceEngine.enrollOwnerVoiceSample(env)
+    fun verifyVoice() = container.voiceEngine.verifyOwnerVoiceGate()
+    fun clearVoiceprints() = container.voiceEngine.clearVoiceprints()
+    fun toggleVoiceLock(enabled: Boolean) = container.voiceEngine.setVoiceLockEnabled(enabled)
+    fun startListening(lang: String) = container.voiceEngine.startHandsFreeListening(lang)
+    fun stopVoice() = container.voiceEngine.interruptAllVoice()
+    fun connectGeminiLive() = container.voiceEngine.connectGeminiLiveSession()
+    fun disconnectGeminiLive() = container.voiceEngine.disconnectGeminiLiveSession()
+
+    fun enablePocketLock(idleOledDim: Boolean) {
+        AgentAccessibilityService.instance?.enablePocketTouchLock(idleOledDim)
+    }
+    fun dismissPopups() {
+        AgentAccessibilityService.instance?.dismissPopupsHumanLike()
+    }
+    fun inspectUiTree(): String {
+        return AgentAccessibilityService.instance?.inspectCurrentUiTreeSummary()
+            ?: "Accessibility service not enabled."
+    }
+    fun clickElement(label: String) {
+        AgentAccessibilityService.instance?.clickElementWithSelfHealing(label)
+    }
+    fun openPlayStoreApp(query: String) {
+        AgentAccessibilityService.instance?.openPlayStoreAppInstaller(query)
+    }
+
+    fun bindCamera(owner: LifecycleOwner, previewView: PreviewView, useFront: Boolean) {
+        container.cameraVisionManager.bindCamera(owner, previewView, useFront)
+    }
+    fun enrollFace() = container.cameraVisionManager.enrollOwnerFace()
+    fun verifyFaceUnlock() {
+        container.cameraVisionManager.verifyOwnerFace {
+            AgentAccessibilityService.instance?.disablePocketLockAndIdleScreen()
+        }
+    }
+    fun takeSelfieCountdown() = container.cameraVisionManager.takeHandsFreeSelfieWithCountdown()
+    fun analyzeVideoUri(uri: Uri) = container.cameraVisionManager.analyzeVideoForSocialMetadata(uri)
+    fun trimVideoUri(uri: Uri) = container.cameraVisionManager.trimClipWithMedia3(uri)
+
+    fun configureWebView(webView: WebView) = container.stealthWebViewManager.configureWebView(webView)
+    fun loadWebUrl(url: String) = container.stealthWebViewManager.loadUrl(url)
+    fun extractDom() = container.stealthWebViewManager.extractDomSnapshot()
+    fun autofillShipping() = container.stealthWebViewManager.autofillShippingFromVault()
+    fun injectOtp(otp: String) = container.stealthWebViewManager.onIncomingOtpReceived(otp)
+    fun resumeWebHandover() = container.stealthWebViewManager.resumeAfterHumanHandover()
+
+    // Phase 3 Guard & Call Actions
+    fun answerIncomingCall() = container.callOrchestrator.answerActiveCall()
+    fun declineBusyCall() = container.callOrchestrator.declineAndAutoReplyBusy()
+    fun toggleClir(enabled: Boolean) = container.callOrchestrator.setClirPrivateEnabled(enabled)
+    fun dialPrivate(num: String) = container.callOrchestrator.dialWithOptionalClir(num)
+    fun dialVoip(dest: String) = container.callOrchestrator.initiateVoipOrTwilioCall(dest)
+    fun loadVoipConfig(): VoipConfig = container.callOrchestrator.loadVoipConfig()
+    fun saveVoipConfig(cfg: VoipConfig) = container.callOrchestrator.saveVoipConfig(cfg)
+    fun generateWebRtcLink(): String = container.callOrchestrator.generateOneTimeWebRtcCallLink()
+
+    fun startHeartbeatService() = AgentForegroundService.start(context)
+    fun stopHeartbeatService() = AgentForegroundService.stop(context)
+    fun runBriefingNow() {
+        val intent = android.content.Intent(context, AgentForegroundService::class.java)
+            .setAction(AgentForegroundService.ACTION_RUN_BRIEFING)
+        context.startForegroundService(intent)
+    }
+
+    fun getHmacSecret(): String = container.vaultManager.getOrCreateHmacSecret()
+    fun getRemoteRelayUrl(): String = container.vaultManager.getRemoteRelayUrl()
+    fun getDeadManHours(): Int = container.vaultManager.getDeadManHours()
+    fun refreshAntiTheftState() = container.remoteCommandService.refreshState()
+    fun toggleAntiTheftArmed(armed: Boolean) = container.remoteCommandService.setArmed(armed)
+    fun toggleQuickSettingsGuard(enabled: Boolean) = container.remoteCommandService.setQuickSettingsGuard(enabled)
+    fun captureSimBaseline() {
+        container.remoteCommandService.captureSimBaseline()
+    }
+    fun checkSimTamper() {
+        container.remoteCommandService.checkSimTampering()
+    }
+    fun ownerCheckIn() = container.remoteCommandService.recordOwnerCheckIn()
+    fun updateRelayAndDeadMan(url: String, hours: Int) {
+        container.vaultManager.setRemoteRelayUrl(url)
+        container.vaultManager.setDeadManHours(hours)
+        _statusBanner.value = "Updated Relay & Dead-Man Switch ($hours h)."
+    }
+    fun createSignedCommandJson(cmd: String): String = container.remoteCommandService.createSignedCommandJson(cmd)
+    fun testSignedCommand(json: String) {
+        viewModelScope.launch {
+            container.remoteCommandService.verifyAndExecuteSignedCommand(json)
+        }
+    }
+
+    class Factory(
+        private val context: Context,
+        private val container: AppContainer
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return MainViewModel(context.applicationContext, container) as T
+        }
+    }
+}

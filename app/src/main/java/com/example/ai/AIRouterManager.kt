@@ -1,0 +1,851 @@
+package com.example.ai
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.view.KeyEvent
+import androidx.core.content.ContextCompat
+import com.example.core.AIProviderConfig
+import com.example.core.LaneQueue
+import com.example.core.ProviderProtocol
+import com.example.core.ProviderTier
+import com.example.core.VaultManager
+import com.example.memory.ContactMatch
+import com.example.memory.MemoryManager
+import com.example.memory.PendingDisambiguation
+import com.example.sensors.SensorHealthManager
+import com.example.skills.SkillManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+data class NetworkStatus(
+    val isOnline: Boolean = false,
+    val isWifi: Boolean = false,
+    val isCellular: Boolean = false
+)
+
+sealed class AgentExecutionResult {
+    data class Success(
+        val replyText: String,
+        val providerLabel: String,
+        val tierLabel: String,
+        val tokensEstimated: Int,
+        val usedOfflineEngine: Boolean = false,
+        val executedIntentSummary: String? = null
+    ) : AgentExecutionResult()
+
+    data class NeedsDisambiguation(
+        val disambiguation: PendingDisambiguation,
+        val promptMessage: String
+    ) : AgentExecutionResult()
+
+    data class BlockedByGuard(
+        val reason: String,
+        val canOverrideOnce: Boolean = false
+    ) : AgentExecutionResult()
+}
+
+class AIRouterManager(
+    private val context: Context,
+    private val laneQueue: LaneQueue,
+    private val vaultManager: VaultManager,
+    private val memoryManager: MemoryManager,
+    private val skillManager: SkillManager,
+    private val sensorHealthManager: SensorHealthManager
+) {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private var torchEnabled = false
+
+    private val _lastActiveRoute = MutableStateFlow("Idle (Ready)")
+    val lastActiveRoute: StateFlow<String> = _lastActiveRoute.asStateFlow()
+
+    fun getNetworkStatus(): NetworkStatus {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return NetworkStatus()
+        val network = cm.activeNetwork ?: return NetworkStatus()
+        val caps = cm.getNetworkCapabilities(network) ?: return NetworkStatus()
+        val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        val cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        return NetworkStatus(isOnline = online, isWifi = wifi, isCellular = cellular)
+    }
+
+    suspend fun processOwnerCommand(
+        rawInput: String,
+        requireVision: Boolean = false,
+        bypassMobileDataGuardOnce: Boolean = false
+    ): AgentExecutionResult = laneQueue.enqueue(LaneQueue.LANE_GATEWAY) {
+        val normalized = memoryManager.normalizeBanglish(rawInput)
+        if (normalized.isBlank()) {
+            return@enqueue AgentExecutionResult.Success(
+                replyText = "Ready for your command.",
+                providerLabel = "Local Gateway",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // 1. Deterministic Local / Hardware / Google Intent / Contact Disambiguation check
+        val localOutcome = tryHandleDeterministicCommand(normalized)
+        if (localOutcome != null) {
+            if (localOutcome is AgentExecutionResult.Success) {
+                memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
+                memoryManager.recordTurn("assistant", localOutcome.replyText, localOutcome.providerLabel, 0)
+                memoryManager.logActivity("Gateway", "LocalCommand", localOutcome.replyText)
+            }
+            return@enqueue localOutcome
+        }
+
+        val profile = vaultManager.profile.value
+        val net = getNetworkStatus()
+
+        // 2. Offline Basic Mode
+        if (profile.offlineModeForced || !net.isOnline) {
+            val offlineReply = buildOfflineFallbackReply(normalized)
+            memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
+            memoryManager.recordTurn("assistant", offlineReply, "Offline Basic Mode", 0)
+            _lastActiveRoute.value = "Offline Basic Mode"
+            return@enqueue AgentExecutionResult.Success(
+                replyText = offlineReply,
+                providerLabel = "Offline Basic Mode",
+                tierLabel = "OFFLINE",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // 3. Daily Token Budget Guard
+        if (!vaultManager.isWithinDailyTokenBudget()) {
+            return@enqueue AgentExecutionResult.BlockedByGuard(
+                reason = "Daily API token budget (${profile.dailyTokenBudget}) reached. Increase budget in Settings or switch to Offline Basic Mode.",
+                canOverrideOnce = false
+            )
+        }
+
+        // 4. Mobile Data Guard for heavy/vision calls
+        if (profile.mobileDataGuardEnabled && net.isCellular && !net.isWifi && !bypassMobileDataGuardOnce) {
+            if (requireVision || normalized.length > 500) {
+                return@enqueue AgentExecutionResult.BlockedByGuard(
+                    reason = "Mobile Data Guard paused this heavy/Vision AI request because Wi-Fi is disconnected.",
+                    canOverrideOnce = true
+                )
+            }
+        }
+
+        // 5. Battery Thermal & <15% Guard notice
+        val health = sensorHealthManager.health.value
+        val heavyNotice = if (health.pauseHeavyMediaTasks && requireVision) {
+            "Battery below 15% (not charging): heavy CameraX/Media3 tasks paused; executing text-only AI reasoning.\n\n"
+        } else if (health.isThermalWarning) {
+            "Thermal guard active (${health.batteryTempC}C): minimizing heavy background loads.\n\n"
+        } else {
+            ""
+        }
+
+        // 6. Auto Free-to-Paid Smart Routing
+        val orderedProviders = buildOrderedCandidateList(requireVision = requireVision && !health.pauseHeavyMediaTasks)
+        if (orderedProviders.isEmpty()) {
+            return@enqueue AgentExecutionResult.BlockedByGuard(
+                reason = "No AI provider has an API key configured yet. Open Settings -> AI Providers to add a Free Gemini/Groq/OpenRouter key.",
+                canOverrideOnce = false
+            )
+        }
+
+        val systemContext = buildString {
+            appendLine(memoryManager.buildContextPromptBlock())
+            val skillBlock = skillManager.resolveMatchingSkillsContext(normalized)
+            if (skillBlock.isNotBlank()) {
+                appendLine()
+                appendLine(skillBlock)
+            }
+            appendLine()
+            appendLine("## Live Device Telemetry")
+            appendLine("Battery: ${health.batteryPercent}% (${health.batteryTempC}C, charging=${health.isCharging})")
+            appendLine("RAM: ${health.ramUsedMb}/${health.ramTotalMb}MB | Storage Free: ${String.format("%.1f", health.storageFreeGb)}GB")
+            appendLine("Light: ${health.ambientLightLux}lx | Compass: ${health.compassAzimuthDeg}deg ${health.compassCardinal} | PocketNear: ${health.isNearPocket}")
+        }
+
+        val failureTrace = mutableListOf<String>()
+        for (provider in orderedProviders) {
+            val apiKey = vaultManager.getApiKey(provider.id)
+            if (apiKey.isBlank()) continue
+
+            val attempt = withContext(Dispatchers.IO) {
+                invokeProvider(
+                    provider = provider,
+                    apiKey = apiKey,
+                    systemPrompt = systemContext,
+                    userMessage = normalized,
+                    useSearchGrounding = provider.supportsSearchGrounding && needsWebGrounding(normalized)
+                )
+            }
+
+            if (attempt.isSuccess) {
+                val reply = heavyNotice + attempt.getOrThrow()
+                val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(reply)
+                vaultManager.recordTokensUsed(estTokens)
+                memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
+                memoryManager.recordTurn("assistant", reply, provider.name, estTokens)
+                memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
+                _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
+                return@enqueue AgentExecutionResult.Success(
+                    replyText = reply,
+                    providerLabel = provider.name,
+                    tierLabel = provider.tier.name,
+                    tokensEstimated = estTokens
+                )
+            } else {
+                val errMsg = attempt.exceptionOrNull()?.message ?: "unknown error"
+                failureTrace.add("${provider.name} (${provider.tier}): $errMsg")
+                memoryManager.logActivity("AIRouter", "Failover", "${provider.name} failed -> $errMsg")
+            }
+        }
+
+        return@enqueue AgentExecutionResult.BlockedByGuard(
+            reason = "All configured FREE and PAID providers failed:\n" + failureTrace.joinToString("\n"),
+            canOverrideOnce = false
+        )
+    }
+
+    suspend fun resolveDisambiguationSelection(
+        pending: PendingDisambiguation,
+        chosen: ContactMatch,
+        saveRelationLabel: String?
+    ): AgentExecutionResult = laneQueue.enqueue(LaneQueue.LANE_GATEWAY) {
+        if (!saveRelationLabel.isNullOrBlank()) {
+            memoryManager.saveLearnedContactRelation(
+                alias = pending.queryTerm,
+                contact = chosen,
+                relationLabel = saveRelationLabel
+            )
+            memoryManager.logActivity(
+                "Memory",
+                "LearnedRelation",
+                "${pending.queryTerm} -> ${chosen.displayName} (${chosen.phoneNumber}) as $saveRelationLabel"
+            )
+        }
+        val launched = launchPhoneCallOrDialer(chosen.phoneNumber)
+        val relationNote = if (!saveRelationLabel.isNullOrBlank()) {
+            " Saved permanently to MEMORY.md as '$saveRelationLabel'."
+        } else {
+            ""
+        }
+        val reply = "${if (launched) "Calling" else "Prepared dialer for"} ${chosen.displayName} (${chosen.phoneNumber}).$relationNote"
+        memoryManager.recordTurn("assistant", reply, "Contacts Resolver", 0)
+        AgentExecutionResult.Success(
+            replyText = reply,
+            providerLabel = "Contacts Resolver",
+            tierLabel = "LOCAL",
+            tokensEstimated = 0,
+            usedOfflineEngine = true,
+            executedIntentSummary = "Dial ${chosen.displayName}"
+        )
+    }
+
+    private fun buildOrderedCandidateList(requireVision: Boolean): List<AIProviderConfig> {
+        val enabled = vaultManager.providers.value.filter {
+            it.enabled && vaultManager.getApiKey(it.id).isNotBlank() && (!requireVision || it.supportsVision)
+        }
+        val freeTier = enabled.filter { it.tier == ProviderTier.FREE }.sortedBy { it.priority }
+        val paidTier = enabled.filter { it.tier == ProviderTier.PAID }.sortedBy { it.priority }
+        return freeTier + paidTier
+    }
+
+    private fun tryHandleDeterministicCommand(normalized: String): AgentExecutionResult? {
+        val lower = normalized.lowercase()
+
+        // Flashlight ON / OFF
+        if (lower.contains("flashlight on") || lower.contains("torch on") || lower == "torch") {
+            val ok = setTorch(true)
+            return AgentExecutionResult.Success(
+                replyText = if (ok) "Flashlight turned ON." else "Flashlight unavailable on this camera unit.",
+                providerLabel = "Hardware Controller",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+        if (lower.contains("flashlight off") || lower.contains("torch off")) {
+            val ok = setTorch(false)
+            return AgentExecutionResult.Success(
+                replyText = if (ok) "Flashlight turned OFF." else "Flashlight unavailable on this camera unit.",
+                providerLabel = "Hardware Controller",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // Media Playback Controls
+        if (lower in listOf("pause music", "play music", "play/pause", "pause media", "next song", "previous song")) {
+            val keyCode = when {
+                lower.contains("next") -> KeyEvent.KEYCODE_MEDIA_NEXT
+                lower.contains("previous") -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            }
+            dispatchMediaKey(keyCode)
+            return AgentExecutionResult.Success(
+                replyText = "Dispatched media control ($lower).",
+                providerLabel = "Media Controller",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // Battery & Sensor Status Readout
+        if (lower.contains("battery status") || lower.contains("sensor status") || lower.contains("device health")) {
+            val h = sensorHealthManager.health.value
+            val text = buildString {
+                appendLine("Device Health Telemetry:")
+                appendLine("• Battery: ${h.batteryPercent}% (${h.batteryTempC}°C, charging=${h.isCharging})")
+                appendLine("• RAM: ${h.ramUsedMb}/${h.ramTotalMb} MB | Free Storage: ${String.format("%.1f", h.storageFreeGb)} GB")
+                appendLine("• Proximity: ${if (h.isNearPocket) "NEAR (Pocket-Ready)" else "CLEAR"} | Light: ${h.ambientLightLux} lx")
+                append("• Compass: ${h.compassAzimuthDeg}° ${h.compassCardinal} | Accel: ${String.format("%.2f", h.accelerationG)}G")
+            }
+            return AgentExecutionResult.Success(
+                replyText = text,
+                providerLabel = "SensorHealthManager",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // Alarm Intent
+        val alarmMatch = Regex("""set alarm(?: for)? (\d{1,2}):(\d{2})""").find(lower)
+        if (alarmMatch != null) {
+            val hour = alarmMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 7
+            val min = alarmMatch.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
+            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                putExtra(AlarmClock.EXTRA_HOUR, hour)
+                putExtra(AlarmClock.EXTRA_MINUTES, min)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+            return AgentExecutionResult.Success(
+                replyText = "Opened Alarm setup for ${String.format("%02d:%02d", hour, min)}.",
+                providerLabel = "Alarm Intent",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // Google Maps Navigation Intent
+        if (lower.startsWith("navigate to ") || lower.startsWith("directions to ")) {
+            val dest = normalized.substringAfter(" to ").trim()
+            if (dest.isNotEmpty()) {
+                val uri = Uri.parse("google.navigation:q=${Uri.encode(dest)}")
+                val mapIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val launched = runCatching { context.startActivity(mapIntent) }.isSuccess
+                return AgentExecutionResult.Success(
+                    replyText = if (launched) "Launched Google Maps navigation to $dest." else "No Maps app available to navigate to $dest.",
+                    providerLabel = "Google Maps Intent",
+                    tierLabel = "LOCAL",
+                    tokensEstimated = 0,
+                    usedOfflineEngine = true
+                )
+            }
+        }
+
+        // Calendar Event Intent
+        if (lower.startsWith("add calendar event ") || lower.startsWith("schedule ")) {
+            val title = normalized.removePrefix("add calendar event ").removePrefix("schedule ").trim()
+            if (title.isNotEmpty()) {
+                val calIntent = Intent(Intent.ACTION_INSERT).apply {
+                    data = CalendarContract.Events.CONTENT_URI
+                    putExtra(CalendarContract.Events.TITLE, title)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val launched = runCatching { context.startActivity(calIntent) }.isSuccess
+                return AgentExecutionResult.Success(
+                    replyText = if (launched) "Opened Calendar to schedule '$title'." else "Could not open Calendar app.",
+                    providerLabel = "Calendar Intent",
+                    tierLabel = "LOCAL",
+                    tokensEstimated = 0,
+                    usedOfflineEngine = true
+                )
+            }
+        }
+
+        // Gmail / Email Intent
+        if (lower.startsWith("email ") || lower.startsWith("send gmail ")) {
+            val body = normalized.substringAfter(" ").trim()
+            val emailIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")).apply {
+                putExtra(Intent.EXTRA_TEXT, body)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val launched = runCatching { context.startActivity(emailIntent) }.isSuccess
+            return AgentExecutionResult.Success(
+                replyText = if (launched) "Opened Gmail / Email composer." else "No email client installed.",
+                providerLabel = "Gmail Intent",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true
+            )
+        }
+
+        // Smart Call + Contact Disambiguation + Permanent Relation Learning
+        if (lower.startsWith("call ")) {
+            val target = normalized.substringAfter(" ").trim()
+            if (target.isNotEmpty()) {
+                val learned = memoryManager.lookupLearnedRelation(target)
+                if (learned != null) {
+                    val launched = launchPhoneCallOrDialer(learned.phoneNumber)
+                    return AgentExecutionResult.Success(
+                        replyText = "${if (launched) "Calling" else "Dialing"} ${learned.displayName} (${learned.phoneNumber}) from learned relation in MEMORY.md.",
+                        providerLabel = "MEMORY.md + Dialer",
+                        tierLabel = "LOCAL",
+                        tokensEstimated = 0,
+                        usedOfflineEngine = true,
+                        executedIntentSummary = "Call ${learned.displayName}"
+                    )
+                }
+
+                val candidates = memoryManager.searchDeviceContacts(target)
+                return when {
+                    candidates.size > 1 -> {
+                        val pending = PendingDisambiguation(
+                            queryTerm = target,
+                            actionVerb = "Call",
+                            candidates = candidates
+                        )
+                        AgentExecutionResult.NeedsDisambiguation(
+                            disambiguation = pending,
+                            promptMessage = "Boss, I found ${candidates.size} contacts matching '$target'. Which one should I call?"
+                        )
+                    }
+                    candidates.size == 1 -> {
+                        val single = candidates.first()
+                        val pending = PendingDisambiguation(
+                            queryTerm = target,
+                            actionVerb = "Call",
+                            candidates = candidates,
+                            awaitingRelationConfirmation = single
+                        )
+                        AgentExecutionResult.NeedsDisambiguation(
+                            disambiguation = pending,
+                            promptMessage = "Found ${single.displayName} (${single.phoneNumber}). Confirm call & optionally save permanent relation in MEMORY.md."
+                        )
+                    }
+                    else -> {
+                        AgentExecutionResult.Success(
+                            replyText = "No contact matching '$target' found (ensure Contacts permission is granted in Health tab).",
+                            providerLabel = "Contacts Resolver",
+                            tierLabel = "LOCAL",
+                            tokensEstimated = 0,
+                            usedOfflineEngine = true
+                        )
+                    }
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun buildOfflineFallbackReply(normalized: String): String {
+        return buildString {
+            appendLine("Offline Basic Mode is active (internet unavailable or forced offline).")
+            appendLine("Available deterministic commands right now:")
+            appendLine("• 'Call Abbu' / 'Call <contact>' (with smart disambiguation)")
+            appendLine("• 'Flashlight on' / 'Flashlight off'")
+            appendLine("• 'Set alarm 07:30'")
+            appendLine("• 'Play/Pause music' / 'Next song'")
+            appendLine("• 'Battery status' / 'Sensor status'")
+            append("• 'Navigate to <place>' / 'Schedule <event>'")
+        }
+    }
+
+    private fun needsWebGrounding(text: String): Boolean {
+        val lower = text.lowercase()
+        val keywords = listOf(
+            "price", "fare", "bus", "train", "dhaka", "khulna", "schedule",
+            "weather", "news", "latest", "today", "score", "route", "ticket"
+        )
+        return keywords.any { lower.contains(it) }
+    }
+
+    private fun invokeProvider(
+        provider: AIProviderConfig,
+        apiKey: String,
+        systemPrompt: String,
+        userMessage: String,
+        useSearchGrounding: Boolean
+    ): Result<String> = runCatching {
+        when (provider.protocol) {
+            ProviderProtocol.GEMINI -> callGemini(provider, apiKey, systemPrompt, userMessage, useSearchGrounding)
+            ProviderProtocol.OPENAI_COMPAT,
+            ProviderProtocol.HUGGINGFACE -> callOpenAICompat(provider, apiKey, systemPrompt, userMessage)
+            ProviderProtocol.ANTHROPIC -> callAnthropic(provider, apiKey, systemPrompt, userMessage)
+        }
+    }
+
+    private fun callGemini(
+        provider: AIProviderConfig,
+        apiKey: String,
+        systemPrompt: String,
+        userMessage: String,
+        useSearchGrounding: Boolean
+    ): String {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val url = "$cleanBase/models/${provider.modelName}:generateContent?key=$apiKey"
+        val payload = JSONObject().apply {
+            put("systemInstruction", JSONObject().apply {
+                put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+            })
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+            }))
+            if (useSearchGrounding) {
+                put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+            }
+        }
+        val req = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            val json = JSONObject(raw)
+            val candidates = json.optJSONArray("candidates") ?: error("Empty Gemini candidates")
+            val first = candidates.getJSONObject(0)
+            val parts = first.getJSONObject("content").getJSONArray("parts")
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.getJSONObject(i)
+                if (part.has("text")) sb.append(part.getString("text"))
+            }
+            val text = sb.toString().trim()
+            if (text.isBlank()) error("Blank Gemini response")
+            return text
+        }
+    }
+
+    private fun callOpenAICompat(
+        provider: AIProviderConfig,
+        apiKey: String,
+        systemPrompt: String,
+        userMessage: String
+    ): String {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val url = "$cleanBase/chat/completions"
+        val payload = JSONObject().apply {
+            put("model", provider.modelName)
+            put("messages", JSONArray().apply {
+                put(JSONObject().put("role", "system").put("content", systemPrompt))
+                put(JSONObject().put("role", "user").put("content", userMessage))
+            })
+            put("temperature", 0.5)
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            val json = JSONObject(raw)
+            val choices = json.optJSONArray("choices") ?: error("No choices in response")
+            val msg = choices.getJSONObject(0).getJSONObject("message").getString("content").trim()
+            if (msg.isBlank()) error("Empty assistant message")
+            return msg
+        }
+    }
+
+    private fun callAnthropic(
+        provider: AIProviderConfig,
+        apiKey: String,
+        systemPrompt: String,
+        userMessage: String
+    ): String {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val url = "$cleanBase/messages"
+        val payload = JSONObject().apply {
+            put("model", provider.modelName)
+            put("max_tokens", 1024)
+            put("system", systemPrompt)
+            put("messages", JSONArray().apply {
+                put(JSONObject().put("role", "user").put("content", userMessage))
+            })
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("x-api-key", apiKey)
+            .header("anthropic-version", "2023-06-01")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                error("HTTP ${resp.code}: ${raw.take(200)}")
+            }
+            val json = JSONObject(raw)
+            val content = json.optJSONArray("content") ?: error("Empty Anthropic content")
+            val sb = StringBuilder()
+            for (i in 0 until content.length()) {
+                val block = content.getJSONObject(i)
+                if (block.optString("type") == "text") {
+                    sb.append(block.optString("text"))
+                }
+            }
+            val text = sb.toString().trim()
+            if (text.isBlank()) error("Empty Anthropic text")
+            return text
+        }
+    }
+
+    private fun setTorch(enabled: Boolean): Boolean {
+        return runCatching {
+            val camManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = camManager.cameraIdList.firstOrNull { id ->
+                camManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return false
+            camManager.setTorchMode(cameraId, enabled)
+            torchEnabled = enabled
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun dispatchMediaKey(keyCode: Int) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    private fun launchPhoneCallOrDialer(number: String): Boolean {
+        val clean = number.replace(Regex("[^0-9+*#]"), "")
+        val callGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+        val action = if (callGranted) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, Uri.parse("tel:$clean")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+        return callGranted
+    }
+
+    fun getFirstGeminiKey(): String? {
+        val gemini = vaultManager.providers.value.firstOrNull {
+            it.enabled && it.protocol == ProviderProtocol.GEMINI && vaultManager.getApiKey(it.id).isNotBlank()
+        } ?: return null
+        return vaultManager.getApiKey(gemini.id)
+    }
+
+    suspend fun analyzeVisionBase64(
+        prompt: String,
+        base64Image: String,
+        mimeType: String = "image/jpeg",
+        bypassMobileDataGuardOnce: Boolean = false
+    ): Result<String> = laneQueue.enqueue(LaneQueue.LANE_GATEWAY) {
+        runCatching {
+            val profile = vaultManager.profile.value
+            val net = getNetworkStatus()
+            if (profile.offlineModeForced || !net.isOnline) {
+                error("Vision AI requires an active internet connection.")
+            }
+            if (!vaultManager.isWithinDailyTokenBudget()) {
+                error("Daily API token budget reached.")
+            }
+            if (profile.mobileDataGuardEnabled && net.isCellular && !net.isWifi && !bypassMobileDataGuardOnce) {
+                error("Mobile Data Guard paused Vision upload while off Wi-Fi.")
+            }
+            if (sensorHealthManager.health.value.pauseHeavyMediaTasks) {
+                error("Battery below 15% (not charging): heavy Vision task paused.")
+            }
+
+            val visionProviders = buildOrderedCandidateList(requireVision = true)
+            if (visionProviders.isEmpty()) {
+                error("No Vision-capable AI provider has an API key configured.")
+            }
+
+            var lastErr: Throwable? = null
+            for (provider in visionProviders) {
+                val apiKey = vaultManager.getApiKey(provider.id)
+                val attempt = withContext(Dispatchers.IO) {
+                    runCatching {
+                        when (provider.protocol) {
+                            ProviderProtocol.GEMINI -> callGeminiVision(provider, apiKey, prompt, base64Image, mimeType)
+                            ProviderProtocol.OPENAI_COMPAT,
+                            ProviderProtocol.HUGGINGFACE -> callOpenAIVision(provider, apiKey, prompt, base64Image, mimeType)
+                            ProviderProtocol.ANTHROPIC -> callAnthropicVision(provider, apiKey, prompt, base64Image, mimeType)
+                        }
+                    }
+                }
+                if (attempt.isSuccess) {
+                    val reply = attempt.getOrThrow()
+                    val estTokens = estimateTokens(prompt) + 650 + estimateTokens(reply)
+                    vaultManager.recordTokensUsed(estTokens)
+                    memoryManager.logActivity("AIRouterVision", provider.tier.name, "Vision served via ${provider.name}")
+                    _lastActiveRoute.value = "${provider.name} Vision [${provider.tier.name}]"
+                    return@runCatching reply
+                } else {
+                    lastErr = attempt.exceptionOrNull()
+                }
+            }
+            throw (lastErr ?: IllegalStateException("All Vision providers failed."))
+        }
+    }
+
+    private fun callGeminiVision(
+        provider: AIProviderConfig,
+        apiKey: String,
+        prompt: String,
+        base64Image: String,
+        mimeType: String
+    ): String {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val url = "$cleanBase/models/${provider.modelName}:generateContent?key=$apiKey"
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().apply {
+                    put(JSONObject().put("text", prompt))
+                    put(JSONObject().put("inlineData", JSONObject().apply {
+                        put("mimeType", mimeType)
+                        put("data", base64Image)
+                    }))
+                })
+            }))
+        }
+        val req = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${raw.take(200)}")
+            val json = JSONObject(raw)
+            val parts = json.getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts")
+            return (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }.trim()
+        }
+    }
+
+    private fun callOpenAIVision(
+        provider: AIProviderConfig,
+        apiKey: String,
+        prompt: String,
+        base64Image: String,
+        mimeType: String
+    ): String {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val url = "$cleanBase/chat/completions"
+        val payload = JSONObject().apply {
+            put("model", provider.modelName)
+            put("messages", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("content", JSONArray().apply {
+                    put(JSONObject().put("type", "text").put("text", prompt))
+                    put(JSONObject().put("type", "image_url").put("image_url", JSONObject().apply {
+                        put("url", "data:$mimeType;base64,$base64Image")
+                    }))
+                })
+            }))
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${raw.take(200)}")
+            val json = JSONObject(raw)
+            return json.getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").getString("content").trim()
+        }
+    }
+
+    private fun callAnthropicVision(
+        provider: AIProviderConfig,
+        apiKey: String,
+        prompt: String,
+        base64Image: String,
+        mimeType: String
+    ): String {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val url = "$cleanBase/messages"
+        val payload = JSONObject().apply {
+            put("model", provider.modelName)
+            put("max_tokens", 1024)
+            put("messages", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("content", JSONArray().apply {
+                    put(JSONObject().put("type", "image").put("source", JSONObject().apply {
+                        put("type", "base64")
+                        put("media_type", mimeType)
+                        put("data", base64Image)
+                    }))
+                    put(JSONObject().put("type", "text").put("text", prompt))
+                })
+            }))
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("x-api-key", apiKey)
+            .header("anthropic-version", "2023-06-01")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${raw.take(200)}")
+            val json = JSONObject(raw)
+            val arr = json.getJSONArray("content")
+            return (0 until arr.length()).joinToString("") {
+                val b = arr.getJSONObject(it)
+                if (b.optString("type") == "text") b.optString("text") else ""
+            }.trim()
+        }
+    }
+
+    private fun estimateTokens(text: String): Int = (text.length / 4).coerceAtLeast(1)
+}

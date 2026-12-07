@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ClawOS</string>
+    <string name="accessibility_service_description">ClawOS UI Eye and Hands: Inspects live screen hierarchy without screenshots, executes human-paced taps, dismisses popups, and enables Pocket Touch-Lock with hardware volume combo unlock.</string>
+    <string name="device_admin_description">ClawOS Anti-Theft Guard: Enables remote lock and emergency wipe from paired owner device without requiring root.</string>
+    <string name="tab_command">Command</string>
+    <string name="tab_organs">Organs</string>
+    <string name="tab_browser">Browser</string>
+    <string name="tab_guard">Guard</string>
+    <string name="tab_onboarding">Health</string>
+    <string name="tab_memory">Memory</string>
+    <string name="tab_settings">Settings</string>
+</resources>

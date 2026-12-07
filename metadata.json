@@ -1,0 +1,6 @@
+{
+  "name": "ClawOS",
+  "description": "Personal native Android AI agent and utility command center adapting the OpenClaw architecture with universal multi-provider routing, Markdown memory, hardware telemetry, and OTA updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
