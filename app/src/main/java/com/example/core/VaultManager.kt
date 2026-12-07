@@ -455,6 +455,20 @@ class VaultManager(private val context: Context) {
         prefs.edit().putBoolean("clir_prefix_31", enabled).apply()
     }
 
+    fun isHandsFreeWakeEnabled(): Boolean = prefs.getBoolean("hands_free_wake_enabled", true)
+    fun setHandsFreeWakeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("hands_free_wake_enabled", enabled).apply()
+    }
+
+    fun getWakeWordsCsv(): String = prefs.getString(
+        "hands_free_wake_words",
+        "claw,clawos,hey claw,hello claw,jarvis,boss,ক্ল,হ্যালো,শুনছো,শোনো,এই যে,বস"
+    ).orEmpty().ifBlank { "claw,clawos,hey claw,hello claw,jarvis,boss,ক্ল,হ্যালো,শুনছো,শোনো,এই যে,বস" }
+
+    fun setWakeWordsCsv(csv: String) {
+        prefs.edit().putString("hands_free_wake_words", csv.trim()).apply()
+    }
+
     private fun todayKey(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 

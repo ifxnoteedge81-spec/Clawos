@@ -70,6 +70,7 @@ fun OrgansScreen(
     onVerifyVoice: () -> Unit,
     onClearVoiceprints: () -> Unit,
     onToggleVoiceLock: (Boolean) -> Unit,
+    onToggleHandsFreeWake: (Boolean) -> Unit,
     onStartListening: (String) -> Unit,
     onStopVoice: () -> Unit,
     onConnectGeminiLive: () -> Unit,
@@ -132,17 +133,36 @@ fun OrgansScreen(
                         Text("3-Layer ENC & Owner Voice Lock", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        text = "BT SCO: ${if (voiceState.bluetoothScoConnected) "Connected" else "Phone Speaker"} | " +
-                            "Samples: ${voiceState.enrolledSamplesCount} | NS=${voiceState.hardwareNsAvailable} AEC=${voiceState.hardwareAecAvailable}",
+                        text = "Audio: ${if (voiceState.bluetoothScoConnected) "Bluetooth" else "Phone Mic & Speaker"} | " +
+                            "Wake: ${if (voiceState.isWakeMonitorActive) "ACTIVE" else if (voiceState.handsFreeWakeEnabled) "Standby" else "OFF"} | " +
+                            "Samples: ${voiceState.enrolledSamplesCount}",
                         fontFamily = MonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = CyanPrimary
+                        color = if (voiceState.isWakeMonitorActive) EmeraldSuccess else CyanPrimary
                     )
                     Text(
                         text = voiceState.lastStatus,
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (voiceState.lastVoiceLockPassed == false) CrimsonError else MaterialTheme.colorScheme.onSurface
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Always-On Wake Call (No BT Needed)")
+                            Text(
+                                text = "Say 'Hey Claw', 'হ্যালো ক্ল', 'শুনছো', or 'বস' out loud",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = voiceState.handsFreeWakeEnabled,
+                            onCheckedChange = onToggleHandsFreeWake
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,

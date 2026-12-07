@@ -134,6 +134,7 @@ class MainViewModel(
         container.sensorHealthManager.refreshSystemSnapshot()
         _networkStatus.value = container.aiRouterManager.getNetworkStatus()
         _permissionChecklist.value = buildChecklist()
+        container.voiceEngine.ensureWakeMonitorIfReady()
     }
 
     private fun buildChecklist(): List<PermissionChecklistItem> {
@@ -452,11 +453,16 @@ class MainViewModel(
             else -> {
                 viewModelScope.launch {
                     val res = container.aiRouterManager.processOwnerCommand(spoken)
-                    if (res is AgentExecutionResult.Success) {
-                        container.voiceEngine.speak(res.replyText.take(220))
-                    } else if (res is AgentExecutionResult.NeedsDisambiguation) {
-                        _pendingDisambiguation.value = res.disambiguation
-                        container.voiceEngine.speak(res.promptMessage)
+                    when (res) {
+                        is AgentExecutionResult.Success -> container.voiceEngine.speak(res.replyText.take(220))
+                        is AgentExecutionResult.NeedsDisambiguation -> {
+                            _pendingDisambiguation.value = res.disambiguation
+                            container.voiceEngine.speak(res.promptMessage)
+                        }
+                        is AgentExecutionResult.BlockedByGuard -> {
+                            _statusBanner.value = res.reason
+                            container.voiceEngine.speak(res.reason.take(180))
+                        }
                     }
                 }
             }
@@ -467,7 +473,8 @@ class MainViewModel(
     fun verifyVoice() = container.voiceEngine.verifyOwnerVoiceGate()
     fun clearVoiceprints() = container.voiceEngine.clearVoiceprints()
     fun toggleVoiceLock(enabled: Boolean) = container.voiceEngine.setVoiceLockEnabled(enabled)
-    fun startListening(lang: String) = container.voiceEngine.startHandsFreeListening(lang)
+    fun toggleHandsFreeWake(enabled: Boolean) = container.voiceEngine.setHandsFreeWakeEnabled(enabled)
+    fun startListening(lang: String) = container.voiceEngine.startHandsFreeListening(lang, fromWakeMonitor = false, skipWakeWordCheck = true)
     fun stopVoice() = container.voiceEngine.interruptAllVoice()
     fun connectGeminiLive() = container.voiceEngine.connectGeminiLiveSession()
     fun disconnectGeminiLive() = container.voiceEngine.disconnectGeminiLiveSession()

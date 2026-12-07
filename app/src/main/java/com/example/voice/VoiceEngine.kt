@@ -22,6 +22,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
@@ -29,13 +30,16 @@ import androidx.core.content.ContextCompat
 import com.example.ai.AIRouterManager
 import com.example.core.VaultManager
 import com.example.memory.MemoryManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -58,6 +62,8 @@ data class VoiceEngineState(
     val isListeningSpeech: Boolean = false,
     val isSpeaking: Boolean = false,
     val bluetoothScoConnected: Boolean = false,
+    val handsFreeWakeEnabled: Boolean = true,
+    val isWakeMonitorActive: Boolean = false,
     val hardwareNsAvailable: Boolean = false,
     val hardwareAecAvailable: Boolean = false,
     val micYieldedForCall: Boolean = false,
@@ -95,6 +101,8 @@ class VoiceEngine(
     private var ttsReady = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var activeVoiceJob: Job? = null
+    private var wakeMonitorJob: Job? = null
+    private var pendingAutoListenAfterSpeak = false
     private var geminiLiveSocket: WebSocket? = null
     private val okHttp = OkHttpClient()
 
@@ -114,24 +122,72 @@ class VoiceEngine(
             if (!_state.value.bluetoothScoConnected) {
                 disableBluetoothScoRouting()
                 _state.value = _state.value.copy(
-                    lastStatus = "Bluetooth disconnected — auto-switched to Phone Speaker."
+                    lastStatus = "Bluetooth disconnected — Phone Mic & Speaker active."
                 )
+                ensureWakeMonitorIfReady()
             }
         }
     }
 
     init {
+        _state.value = _state.value.copy(
+            handsFreeWakeEnabled = vaultManager.isHandsFreeWakeEnabled()
+        )
         tts = TextToSpeech(context.applicationContext, this)
         refreshEnrolledCount()
         refreshBluetoothAudioState()
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         registerCallYieldMonitor()
+        ensureWakeMonitorIfReady()
     }
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
         if (ttsReady) {
             tts?.language = Locale.US
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    mainHandler.post {
+                        _state.value = _state.value.copy(isSpeaking = true)
+                    }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    mainHandler.post {
+                        _state.value = _state.value.copy(isSpeaking = false)
+                        abandonAudioFocus()
+                        if (pendingAutoListenAfterSpeak) {
+                            pendingAutoListenAfterSpeak = false
+                            startHandsFreeListening(
+                                languageTag = "bn-BD",
+                                fromWakeMonitor = true,
+                                skipWakeWordCheck = true
+                            )
+                        } else {
+                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
+                        }
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    mainHandler.post {
+                        pendingAutoListenAfterSpeak = false
+                        _state.value = _state.value.copy(isSpeaking = false)
+                        abandonAudioFocus()
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
+                    }
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    mainHandler.post {
+                        pendingAutoListenAfterSpeak = false
+                        _state.value = _state.value.copy(isSpeaking = false)
+                        abandonAudioFocus()
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 700L)
+                    }
+                }
+            })
         }
     }
 
@@ -141,6 +197,128 @@ class VoiceEngine(
 
     fun setVoiceLockEnabled(enabled: Boolean) {
         _state.value = _state.value.copy(voiceLockEnabled = enabled)
+    }
+
+    fun setHandsFreeWakeEnabled(enabled: Boolean) {
+        vaultManager.setHandsFreeWakeEnabled(enabled)
+        _state.value = _state.value.copy(handsFreeWakeEnabled = enabled)
+        if (enabled) {
+            ensureWakeMonitorIfReady()
+        } else {
+            stopWakeWordMonitor()
+            _state.value = _state.value.copy(lastStatus = "Hands-free Phone Mic wake paused.")
+        }
+    }
+
+    fun ensureWakeMonitorIfReady() {
+        if (!_state.value.handsFreeWakeEnabled) return
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (_state.value.micYieldedForCall || _state.value.isRecordingVoiceprint || _state.value.isListeningSpeech || _state.value.isSpeaking) return
+        if (wakeMonitorJob?.isActive == true) return
+        startWakeWordMonitor()
+    }
+
+    fun stopWakeWordMonitor() {
+        wakeMonitorJob?.cancel()
+        wakeMonitorJob = null
+        _state.value = _state.value.copy(isWakeMonitorActive = false)
+    }
+
+    private fun startWakeWordMonitor() {
+        wakeMonitorJob?.cancel()
+        wakeMonitorJob = scope.launch(Dispatchers.IO) {
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+
+            val recorder = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            }.getOrNull() ?: return@launch
+
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { recorder.release() }
+                return@launch
+            }
+
+            var ns: NoiseSuppressor? = null
+            var aec: AcousticEchoCanceler? = null
+            var triggeredWakeSpeech = false
+
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    ns = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+                if (AcousticEchoCanceler.isAvailable()) {
+                    aec = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                }
+                recorder.startRecording()
+                mainHandler.post {
+                    val modeLabel = if (_state.value.bluetoothScoConnected) "Bluetooth Mic" else "Phone Mic"
+                    _state.value = _state.value.copy(
+                        isWakeMonitorActive = true,
+                        lastStatus = "Wake Monitor ON ($modeLabel — call 'Claw' / 'হ্যালো' / 'শুনছো')"
+                    )
+                }
+
+                val chunk = ShortArray(1280) // 80ms @ 16kHz
+                var noiseFloor = 0.012f
+                var speechFrames = 0
+
+                while (isActive) {
+                    val read = recorder.read(chunk, 0, chunk.size)
+                    if (read <= 0) {
+                        delay(40)
+                        continue
+                    }
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val s = chunk[i] / 32768f
+                        sumSq += s * s
+                    }
+                    val rms = sqrt(sumSq / read).toFloat()
+                    noiseFloor = (0.96f * noiseFloor + 0.04f * minOf(rms, noiseFloor * 1.8f + 0.008f))
+                        .coerceIn(0.004f, 0.05f)
+                    val threshold = maxOf(0.026f, noiseFloor * 3.1f)
+
+                    if (rms >= threshold) {
+                        speechFrames++
+                        if (speechFrames >= 3) {
+                            triggeredWakeSpeech = true
+                            break
+                        }
+                    } else {
+                        speechFrames = (speechFrames - 1).coerceAtLeast(0)
+                    }
+                }
+            } catch (_: CancellationException) {
+                triggeredWakeSpeech = false
+            } catch (_: Exception) {
+                triggeredWakeSpeech = false
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { ns?.release() }
+                runCatching { aec?.release() }
+                runCatching { recorder.release() }
+                mainHandler.post {
+                    _state.value = _state.value.copy(isWakeMonitorActive = false)
+                    if (triggeredWakeSpeech && _state.value.handsFreeWakeEnabled && !_state.value.micYieldedForCall) {
+                        startHandsFreeListening(
+                            languageTag = "bn-BD",
+                            fromWakeMonitor = true,
+                            skipWakeWordCheck = false
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun refreshEnrolledCount() {
@@ -238,10 +416,13 @@ class VoiceEngine(
         } else {
             _state.value = _state.value.copy(lastStatus = "Call ended — Voice Engine ready.")
         }
+        if (!active) {
+            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 800L)
+        }
     }
 
     /**
-     * Captures 2.5s PCM using Layer 1 (BT SCO VOICE_COMMUNICATION),
+     * Captures 2.5s PCM using Layer 1 (BT SCO VOICE_COMMUNICATION or Phone Mic),
      * Layer 2 (Android NoiseSuppressor + AcousticEchoCanceler),
      * Layer 3 (On-device Spectral Noise Gate DSP), and saves MFCC voiceprint.
      */
@@ -255,7 +436,9 @@ class VoiceEngine(
             return
         }
 
+        stopWakeWordMonitor()
         scope.launch {
+            delay(120)
             _state.value = _state.value.copy(
                 isRecordingVoiceprint = true,
                 lastStatus = "Recording 2.5s owner voice sample ($environmentLabel) with 3-Layer ENC..."
@@ -281,6 +464,7 @@ class VoiceEngine(
                     lastStatus = "Enrollment failed: ${err.message}"
                 )
             }
+            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
         }
     }
 
@@ -294,7 +478,9 @@ class VoiceEngine(
             _state.value = _state.value.copy(lastStatus = "Enroll at least one owner voice sample first.")
             return
         }
+        stopWakeWordMonitor()
         scope.launch {
+            delay(120)
             _state.value = _state.value.copy(
                 isRecordingVoiceprint = true,
                 lastStatus = "Speak for 2 seconds to verify 100% Owner Voice Lock..."
@@ -321,10 +507,15 @@ class VoiceEngine(
                     lastStatus = "Verification error: ${err.message}"
                 )
             }
+            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
         }
     }
 
-    fun startHandsFreeListening(languageTag: String = "bn-BD") {
+    fun startHandsFreeListening(
+        languageTag: String = "bn-BD",
+        fromWakeMonitor: Boolean = false,
+        skipWakeWordCheck: Boolean = false
+    ) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             _state.value = _state.value.copy(lastStatus = "Grant Microphone permission in Health tab first.")
             return
@@ -338,94 +529,147 @@ class VoiceEngine(
             return
         }
 
-        requestTransientAudioFocus()
-        if (_state.value.bluetoothScoConnected) enableBluetoothScoRouting()
+        val hadWakeActive = wakeMonitorJob?.isActive == true
+        stopWakeWordMonitor()
 
-        speechRecognizer?.destroy()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    _state.value = _state.value.copy(
-                        isListeningSpeech = true,
-                        lastStatus = "Listening ($languageTag)..."
-                    )
-                }
+        scope.launch {
+            if (hadWakeActive) delay(120)
 
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {
-                    _state.value = _state.value.copy(isListeningSpeech = false)
-                }
+            requestTransientAudioFocus()
+            if (_state.value.bluetoothScoConnected) {
+                enableBluetoothScoRouting()
+            } else {
+                disableBluetoothScoRouting()
+            }
 
-                override fun onError(error: Int) {
-                    _state.value = _state.value.copy(
-                        isListeningSpeech = false,
-                        lastStatus = "SpeechRecognizer error code $error"
-                    )
-                    abandonAudioFocus()
-                }
-
-                override fun onResults(results: Bundle?) {
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val raw = matches?.firstOrNull().orEmpty()
-                    val normalized = memoryManager.normalizeBanglish(raw)
-                    _state.value = _state.value.copy(
-                        isListeningSpeech = false,
-                        lastTranscript = normalized,
-                        lastStatus = "Heard: $normalized"
-                    )
-                    abandonAudioFocus()
-
-                    if (isInterruptPhrase(normalized)) {
-                        interruptAllVoice()
-                    } else if (normalized.isNotBlank()) {
-                        onRecognizedCommandCallback?.invoke(normalized)
+            speechRecognizer?.destroy()
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        _state.value = _state.value.copy(
+                            isListeningSpeech = true,
+                            lastStatus = if (fromWakeMonitor && !skipWakeWordCheck) {
+                                "Voice detected — checking wake call..."
+                            } else {
+                                "Listening ($languageTag)..."
+                            }
+                        )
                     }
-                }
 
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull().orEmpty()
-                    if (isInterruptPhrase(memoryManager.normalizeBanglish(partial))) {
-                        interruptAllVoice()
+                    override fun onBeginningOfSpeech() {}
+                    override fun onRmsChanged(rmsdB: Float) {}
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {
+                        _state.value = _state.value.copy(isListeningSpeech = false)
                     }
-                }
 
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        }
+                    override fun onError(error: Int) {
+                        _state.value = _state.value.copy(
+                            isListeningSpeech = false,
+                            lastStatus = if (fromWakeMonitor && !skipWakeWordCheck) {
+                                "Wake Monitor listening (Phone Mic)..."
+                            } else {
+                                "SpeechRecognizer error code $error"
+                            }
+                        )
+                        abandonAudioFocus()
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 900L)
+                    }
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    override fun onResults(results: Bundle?) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                        val raw = matches.firstOrNull().orEmpty()
+                        val normalized = memoryManager.normalizeBanglish(raw)
+                        _state.value = _state.value.copy(
+                            isListeningSpeech = false,
+                            lastTranscript = normalized,
+                            lastStatus = "Heard: $normalized"
+                        )
+                        abandonAudioFocus()
+
+                        if (isInterruptPhrase(normalized)) {
+                            interruptAllVoice()
+                            return
+                        }
+
+                        if (fromWakeMonitor && !skipWakeWordCheck) {
+                            val matchedWake = matches.firstOrNull { containsWakeWord(memoryManager.normalizeBanglish(it)) }
+                            if (matchedWake == null) {
+                                _state.value = _state.value.copy(
+                                    lastStatus = "Ignored background speech (no wake word)."
+                                )
+                                mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 500L)
+                                return
+                            }
+                            val cleanedCommand = stripWakeWords(memoryManager.normalizeBanglish(matchedWake))
+                            if (cleanedCommand.isBlank()) {
+                                speak("হ্যাঁ বস, বলুন!", autoListenAfterSpeak = true)
+                            } else {
+                                onRecognizedCommandCallback?.invoke(cleanedCommand)
+                            }
+                        } else if (normalized.isNotBlank()) {
+                            onRecognizedCommandCallback?.invoke(normalized)
+                        } else {
+                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
+                        }
+                    }
+
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull().orEmpty()
+                        if (isInterruptPhrase(memoryManager.normalizeBanglish(partial))) {
+                            interruptAllVoice()
+                        }
+                    }
+
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
+            }
+            speechRecognizer?.startListening(intent)
         }
-        speechRecognizer?.startListening(intent)
     }
 
     fun handleMediaButtonHook(): Boolean {
         if (_state.value.isListeningSpeech || _state.value.isSpeaking) {
             interruptAllVoice()
         } else {
-            startHandsFreeListening("bn-BD")
+            startHandsFreeListening("bn-BD", fromWakeMonitor = false, skipWakeWordCheck = true)
         }
         return true
     }
 
-    fun speak(text: String) {
-        if (!ttsReady || text.isBlank()) return
+    fun speak(text: String, autoListenAfterSpeak: Boolean = false) {
+        if (!ttsReady || text.isBlank()) {
+            if (autoListenAfterSpeak) {
+                startHandsFreeListening("bn-BD", fromWakeMonitor = true, skipWakeWordCheck = true)
+            }
+            return
+        }
+        stopWakeWordMonitor()
+        pendingAutoListenAfterSpeak = autoListenAfterSpeak
         val hasBengali = text.any { it in '\u0980'..'\u09FF' }
         val targetLocale = if (hasBengali) Locale.forLanguageTag("bn-BD") else Locale.US
         tts?.language = targetLocale
-        if (_state.value.bluetoothScoConnected) enableBluetoothScoRouting()
+        if (_state.value.bluetoothScoConnected) {
+            enableBluetoothScoRouting()
+        } else {
+            disableBluetoothScoRouting()
+            audioManager.mode = AudioManager.MODE_NORMAL
+        }
         requestTransientAudioFocus()
         _state.value = _state.value.copy(isSpeaking = true)
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "clawos_${System.currentTimeMillis()}")
     }
 
     fun interruptAllVoice() {
+        pendingAutoListenAfterSpeak = false
         activeVoiceJob?.cancel()
         speechRecognizer?.stopListening()
         speechRecognizer?.cancel()
@@ -436,6 +680,39 @@ class VoiceEngine(
             isSpeaking = false,
             lastStatus = "Stopped immediately by owner."
         )
+        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 1000L)
+    }
+
+    private fun containsWakeWord(text: String): Boolean {
+        if (text.isBlank()) return false
+        val lower = text.lowercase(Locale.US)
+        val extraFromVault = vaultManager.getWakeWordsCsv()
+            .split(",")
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotBlank() }
+        val builtIn = listOf(
+            "claw", "clawos", "claws", "close", "hey claw", "hello claw",
+            "jarvis", "boss", "hello", "ক্ল", "ক্লওস", "হ্যালো", "হেলো",
+            "শুনছো", "শোনো", "এই যে", "বস"
+        )
+        return (builtIn + extraFromVault).distinct().any { phrase ->
+            lower.contains(phrase) || text.contains(phrase)
+        }
+    }
+
+    private fun stripWakeWords(text: String): String {
+        var cleaned = text.trim()
+        val prefixes = listOf(
+            "hey clawos", "hello clawos", "hey claw", "hello claw", "clawos", "claw", "claws",
+            "jarvis", "hello", "boss", "হ্যালো ক্ল", "হেলো ক্ল", "এই যে ক্ল", "হ্যালো", "হেলো",
+            "ক্লওস", "ক্ল", "শুনছো", "শোনো", "এই যে", "বস"
+        )
+        for (p in prefixes) {
+            if (cleaned.lowercase(Locale.US).startsWith(p)) {
+                cleaned = cleaned.substring(p.length).trim(' ', ',', ':', '-', '।')
+            }
+        }
+        return cleaned.trim()
     }
 
     fun connectGeminiLiveSession() {
@@ -767,6 +1044,7 @@ class VoiceEngine(
     }
 
     fun release() {
+        stopWakeWordMonitor()
         runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             (telephonyCallback as? TelephonyCallback)?.let {

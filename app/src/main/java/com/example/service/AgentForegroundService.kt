@@ -1,16 +1,19 @@
 package com.example.service
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -119,15 +122,35 @@ class AgentForegroundService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val app = application as? ClawOSApplication
+        val hasMicPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val wakeEnabled = app?.container?.vaultManager?.isHandsFreeWakeEnabled() == true
+
         val notification = NotificationCompat.Builder(this, CHANNEL_HEARTBEAT)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("ClawOS 24/7 Heartbeat Active")
-            .setContentText("Monitoring sensors, XOS permissions, calls & remote guard.")
+            .setContentTitle("ClawOS 24/7 Heartbeat & Voice Active")
+            .setContentText(
+                if (hasMicPermission && wakeEnabled) {
+                    "Listening for wake call (Phone Mic / BT), sensors & guard."
+                } else {
+                    "Monitoring sensors, XOS permissions, calls & remote guard."
+                }
+            )
             .setOngoing(true)
             .setContentIntent(openAppIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val fgsType = if (hasMicPermission && wakeEnabled) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+            startForeground(NOTIF_ID_HEARTBEAT, notification, fgsType)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIF_ID_HEARTBEAT,
                 notification,
@@ -135,6 +158,10 @@ class AgentForegroundService : Service() {
             )
         } else {
             startForeground(NOTIF_ID_HEARTBEAT, notification)
+        }
+
+        if (hasMicPermission && wakeEnabled) {
+            app?.container?.voiceEngine?.ensureWakeMonitorIfReady()
         }
 
         if (wakeLock?.isHeld == false) {

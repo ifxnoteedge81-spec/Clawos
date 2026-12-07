@@ -280,6 +280,7 @@ private fun ClawOSRoot(
                         onVerifyVoice = vm::verifyVoice,
                         onClearVoiceprints = vm::clearVoiceprints,
                         onToggleVoiceLock = vm::toggleVoiceLock,
+                        onToggleHandsFreeWake = vm::toggleHandsFreeWake,
                         onStartListening = vm::startListening,
                         onStopVoice = vm::stopVoice,
                         onConnectGeminiLive = vm::connectGeminiLive,
