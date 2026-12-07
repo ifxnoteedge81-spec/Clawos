@@ -12,6 +12,9 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.Log
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.example.core.AIProviderConfig
@@ -24,11 +27,26 @@ import com.example.memory.MemoryManager
 import com.example.memory.PendingDisambiguation
 import com.example.sensors.SensorHealthManager
 import com.example.skills.SkillManager
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -73,6 +91,25 @@ class AIRouterManager(
     private val sensorHealthManager: SensorHealthManager
 ) {
 
+    companion object {
+        private const val TAG = "AIRouterManager"
+        private const val PRIMARY_TIMEOUT_MS = 25_000L
+        private const val FALLBACK_TIMEOUT_MS = 35_000L
+        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+        private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+        private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+            "unavailable",
+            "overloaded",
+            "high demand",
+            "resource exhausted",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "too many requests",
+            "deadline exceeded"
+        )
+    }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -82,8 +119,78 @@ class AIRouterManager(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private var torchEnabled = false
 
-    private val _lastActiveRoute = MutableStateFlow("Idle (Ready)")
+    private val primaryFirebaseModel: GenerativeModel by lazy {
+        createFirebaseModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackFirebaseModel: GenerativeModel by lazy {
+        createFirebaseModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    }
+
+    private val _lastActiveRoute = MutableStateFlow("Gemini Auto (Free Ready)")
     val lastActiveRoute: StateFlow<String> = _lastActiveRoute.asStateFlow()
+
+    private fun thinkingLevelForModel(modelName: String): ThinkingLevel {
+        return if (modelName.contains("flash-lite", ignoreCase = true)) {
+            ThinkingLevel.MINIMAL
+        } else {
+            ThinkingLevel.LOW
+        }
+    }
+
+    private fun createFirebaseModel(
+        modelName: String,
+        level: ThinkingLevel,
+        systemInstructionText: String? = null
+    ): GenerativeModel {
+        return Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = systemInstructionText?.takeIf { it.isNotBlank() }?.let { sys ->
+                content { text(sys) }
+            }
+        )
+    }
+
+    private fun isTransientAiFailure(e: Throwable): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runFirebaseWithFallback(
+        primary: GenerativeModel = primaryFirebaseModel,
+        fallback: GenerativeModel = fallbackFirebaseModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary Firebase AI model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary Firebase AI model hit transient error; failing over", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
 
     fun getNetworkStatus(): NetworkStatus {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -194,6 +301,45 @@ class AIRouterManager(
 
         val failureTrace = mutableListOf<String>()
         for (provider in orderedProviders) {
+            if (provider.protocol == ProviderProtocol.FIREBASE_AI) {
+                try {
+                    val replyText = invokeFirebaseAiText(provider, systemContext, normalized)
+                    val reply = heavyNotice + replyText
+                    val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(reply)
+                    vaultManager.recordTokensUsed(estTokens)
+                    memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
+                    memoryManager.recordTurn("assistant", reply, provider.name, estTokens)
+                    memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
+                    _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
+                    return@enqueue AgentExecutionResult.Success(
+                        replyText = reply,
+                        providerLabel = provider.name,
+                        tierLabel = provider.tier.name,
+                        tokensEstimated = estTokens
+                    )
+                } catch (e: TimeoutCancellationException) {
+                    val errMsg = "Firebase AI timed out: ${e.message ?: "deadline exceeded"}"
+                    Log.e(TAG, errMsg, e)
+                    failureTrace.add("${provider.name} (${provider.tier}): $errMsg")
+                    memoryManager.logActivity("AIRouter", "Failover", "${provider.name} failed -> $errMsg")
+                    continue
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val errMsg = e.localizedMessage ?: "Firebase AI error"
+                    Log.e(TAG, "Firebase AI failed for ${provider.modelName}", e)
+                    if (!isTransientAiFailure(e)) {
+                        return@enqueue AgentExecutionResult.BlockedByGuard(
+                            reason = "Firebase AI Logic error (${provider.modelName}): $errMsg",
+                            canOverrideOnce = false
+                        )
+                    }
+                    failureTrace.add("${provider.name} (${provider.tier}): $errMsg")
+                    memoryManager.logActivity("AIRouter", "Failover", "${provider.name} failed -> $errMsg")
+                    continue
+                }
+            }
+
             val apiKey = vaultManager.getApiKey(provider.id)
             if (apiKey.isBlank()) continue
 
@@ -229,7 +375,7 @@ class AIRouterManager(
         }
 
         return@enqueue AgentExecutionResult.BlockedByGuard(
-            reason = "All configured FREE and PAID providers failed:\n" + failureTrace.joinToString("\n"),
+            reason = "All active FREE and PAID providers failed:\n" + failureTrace.joinToString("\n"),
             canOverrideOnce = false
         )
     }
@@ -271,7 +417,9 @@ class AIRouterManager(
 
     private fun buildOrderedCandidateList(requireVision: Boolean): List<AIProviderConfig> {
         val enabled = vaultManager.providers.value.filter {
-            it.enabled && vaultManager.getApiKey(it.id).isNotBlank() && (!requireVision || it.supportsVision)
+            it.enabled &&
+                (it.protocol == ProviderProtocol.FIREBASE_AI || vaultManager.getApiKey(it.id).isNotBlank()) &&
+                (!requireVision || it.supportsVision)
         }
         val freeTier = enabled.filter { it.tier == ProviderTier.FREE }.sortedBy { it.priority }
         val paidTier = enabled.filter { it.tier == ProviderTier.PAID }.sortedBy { it.priority }
@@ -497,6 +645,69 @@ class AIRouterManager(
         return keywords.any { lower.contains(it) }
     }
 
+    private suspend fun invokeFirebaseAiText(
+        provider: AIProviderConfig,
+        systemPrompt: String,
+        userMessage: String
+    ): String {
+        val primaryName = provider.modelName.ifBlank { "gemini-4-hydrogen" }
+        val primary = createFirebaseModel(
+            modelName = primaryName,
+            level = thinkingLevelForModel(primaryName),
+            systemInstructionText = systemPrompt
+        )
+        val fallback = createFirebaseModel(
+            modelName = "gemini-3.5-flash-lite",
+            level = ThinkingLevel.MINIMAL,
+            systemInstructionText = systemPrompt
+        )
+        val buffer = StringBuilder()
+        runFirebaseWithFallback(primary = primary, fallback = fallback) { model ->
+            buffer.setLength(0)
+            model.generateContentStream(userMessage).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                }
+            }
+        }
+        val text = buffer.toString().trim()
+        if (text.isBlank()) error("Firebase AI returned an empty response.")
+        return text
+    }
+
+    private suspend fun invokeFirebaseAiVision(
+        provider: AIProviderConfig,
+        prompt: String,
+        base64Image: String
+    ): String {
+        val imageBytes = Base64.decode(base64Image, Base64.DEFAULT)
+        val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+            ?: error("Could not decode image frame for Vision AI.")
+        val primary = if (provider.modelName == "gemini-4-hydrogen" || provider.modelName.isBlank()) {
+            primaryFirebaseModel
+        } else {
+            createFirebaseModel(provider.modelName, thinkingLevelForModel(provider.modelName))
+        }
+        val multimodalPrompt = content {
+            image(bitmap)
+            text(prompt)
+        }
+        val buffer = StringBuilder()
+        runFirebaseWithFallback(primary = primary, fallback = fallbackFirebaseModel) { model ->
+            buffer.setLength(0)
+            model.generateContentStream(multimodalPrompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                }
+            }
+        }
+        val text = buffer.toString().trim()
+        if (text.isBlank()) error("Firebase AI Vision returned an empty response.")
+        return text
+    }
+
     private fun invokeProvider(
         provider: AIProviderConfig,
         apiKey: String,
@@ -505,6 +716,7 @@ class AIRouterManager(
         useSearchGrounding: Boolean
     ): Result<String> = runCatching {
         when (provider.protocol) {
+            ProviderProtocol.FIREBASE_AI -> error("Use invokeFirebaseAiText for Firebase AI Logic")
             ProviderProtocol.GEMINI -> callGemini(provider, apiKey, systemPrompt, userMessage, useSearchGrounding)
             ProviderProtocol.OPENAI_COMPAT,
             ProviderProtocol.HUGGINGFACE -> callOpenAICompat(provider, apiKey, systemPrompt, userMessage)
@@ -707,10 +919,35 @@ class AIRouterManager(
 
             var lastErr: Throwable? = null
             for (provider in visionProviders) {
+                if (provider.protocol == ProviderProtocol.FIREBASE_AI) {
+                    try {
+                        val reply = invokeFirebaseAiVision(provider, prompt, base64Image)
+                        val estTokens = estimateTokens(prompt) + 650 + estimateTokens(reply)
+                        vaultManager.recordTokensUsed(estTokens)
+                        memoryManager.logActivity("AIRouterVision", provider.tier.name, "Vision served via ${provider.name}")
+                        _lastActiveRoute.value = "${provider.name} Vision [${provider.tier.name}]"
+                        return@runCatching reply
+                    } catch (e: TimeoutCancellationException) {
+                        Log.e(TAG, "Firebase AI Vision timed out", e)
+                        lastErr = e
+                        continue
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Firebase AI Vision failed", e)
+                        if (!isTransientAiFailure(e)) {
+                            throw e
+                        }
+                        lastErr = e
+                        continue
+                    }
+                }
+
                 val apiKey = vaultManager.getApiKey(provider.id)
                 val attempt = withContext(Dispatchers.IO) {
                     runCatching {
                         when (provider.protocol) {
+                            ProviderProtocol.FIREBASE_AI -> error("Handled above")
                             ProviderProtocol.GEMINI -> callGeminiVision(provider, apiKey, prompt, base64Image, mimeType)
                             ProviderProtocol.OPENAI_COMPAT,
                             ProviderProtocol.HUGGINGFACE -> callOpenAIVision(provider, apiKey, prompt, base64Image, mimeType)

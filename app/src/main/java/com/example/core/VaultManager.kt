@@ -31,6 +31,7 @@ import javax.crypto.spec.SecretKeySpec
 enum class ProviderTier { FREE, PAID }
 
 enum class ProviderProtocol {
+    FIREBASE_AI,
     GEMINI,
     OPENAI_COMPAT,
     ANTHROPIC,
@@ -118,10 +119,22 @@ class VaultManager(private val context: Context) {
 
     private fun defaultProviders(): List<AIProviderConfig> = listOf(
         AIProviderConfig(
+            id = "firebase_gemini_auto",
+            name = "Gemini Auto (Built-in Free)",
+            baseUrl = "firebase-ai-logic",
+            modelName = "gemini-4-hydrogen",
+            tier = ProviderTier.FREE,
+            protocol = ProviderProtocol.FIREBASE_AI,
+            enabled = true,
+            priority = 0,
+            supportsVision = true,
+            supportsSearchGrounding = true
+        ),
+        AIProviderConfig(
             id = "gemini_free",
-            name = "Google Gemini (Free / Live)",
+            name = "Google Gemini (Custom Key)",
             baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-            modelName = "gemini-2.5-flash",
+            modelName = "gemini-3.5-flash-lite",
             tier = ProviderTier.FREE,
             protocol = ProviderProtocol.GEMINI,
             enabled = true,
@@ -243,7 +256,12 @@ class VaultManager(private val context: Context) {
                     isCustom = obj.optBoolean("isCustom", false)
                 )
             }
-        }.getOrElse { defaultProviders() }
+        }.getOrElse { defaultProviders() }.toMutableList()
+        if (parsed.none { it.protocol == ProviderProtocol.FIREBASE_AI }) {
+            val builtIn = defaultProviders().first { it.protocol == ProviderProtocol.FIREBASE_AI }
+            parsed.add(0, builtIn)
+            saveProvidersList(parsed)
+        }
         _providers.value = parsed.sortedWith(compareBy<AIProviderConfig> { it.tier.ordinal }.thenBy { it.priority })
     }
 
@@ -299,7 +317,9 @@ class VaultManager(private val context: Context) {
     }
 
     fun hasAnyConfiguredApiKey(): Boolean {
-        return _providers.value.any { it.enabled && getApiKey(it.id).isNotBlank() }
+        return _providers.value.any {
+            it.enabled && (it.protocol == ProviderProtocol.FIREBASE_AI || getApiKey(it.id).isNotBlank())
+        }
     }
 
     private fun loadProfile() {

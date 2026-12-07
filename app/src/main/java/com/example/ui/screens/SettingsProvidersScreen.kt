@@ -53,6 +53,7 @@ import com.example.BuildConfig
 import com.example.core.AIProviderConfig
 import com.example.core.CrashRecord
 import com.example.core.OwnerVaultProfile
+import com.example.core.ProviderProtocol
 import com.example.core.ProviderTier
 import com.example.ota.OtaStatus
 import com.example.ui.theme.AmberSecondary
@@ -341,7 +342,14 @@ fun SettingsProvidersScreen(
         }
 
         items(providers, key = { it.id }) { provider ->
-            val hasKey = getApiKey(provider.id).isNotBlank()
+            val isBuiltInAuto = provider.protocol == ProviderProtocol.FIREBASE_AI
+            val hasKey = isBuiltInAuto || getApiKey(provider.id).isNotBlank()
+            val keyBadgeText = when {
+                isBuiltInAuto && provider.enabled -> "Auto-Connected (Free)"
+                isBuiltInAuto -> "Auto Mode Paused"
+                hasKey -> "API Key Encrypted"
+                else -> "No Key Set"
+            }
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -378,10 +386,10 @@ fun SettingsProvidersScreen(
                             }
                         }
                         Text(
-                            text = "${provider.modelName} • P${provider.priority} • ${if (hasKey) "API Key Encrypted" else "No Key Set"}",
+                            text = "${provider.modelName} • P${provider.priority} • $keyBadgeText",
                             fontFamily = MonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (hasKey) CyanPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (hasKey && provider.enabled) CyanPrimary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     if (provider.isCustom) {
@@ -454,13 +462,21 @@ fun SettingsProvidersScreen(
             title = { Text(current.name) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = baseUrl,
-                        onValueChange = { baseUrl = it },
-                        label = { Text("Base URL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (current.protocol == ProviderProtocol.FIREBASE_AI) {
+                        Text(
+                            text = "Built-in Firebase AI Logic (App Check) — automatically connected without any API key.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = EmeraldSuccess
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { baseUrl = it },
+                            label = { Text("Base URL") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     OutlinedTextField(
                         value = modelName,
                         onValueChange = { modelName = it },
@@ -468,14 +484,16 @@ fun SettingsProvidersScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { apiKey = it },
-                        label = { Text("API Key (Encrypted in Keystore)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (current.protocol != ProviderProtocol.FIREBASE_AI) {
+                        OutlinedTextField(
+                            value = apiKey,
+                            onValueChange = { apiKey = it },
+                            label = { Text("API Key (Encrypted in Keystore)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     OutlinedTextField(
                         value = priorityText,
                         onValueChange = { priorityText = it.filter(Char::isDigit) },
