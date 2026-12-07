@@ -92,25 +92,155 @@ class DeviceActionEngine(private val context: Context) {
         return list
     }
 
-    fun buildContextSummaryForPrompt(): String {
-        val apps = getInstalledLaunchableApps().take(45)
+    fun buildContextSummaryForPrompt(userQuery: String = ""): String {
+        val allApps = getInstalledLaunchableApps()
+        val qLower = userQuery.lowercase()
+        val prioritized = allApps.filter { app ->
+            qLower.contains(app.label.lowercase()) ||
+                APP_ALIASES.any { (canon, forms) ->
+                    app.label.lowercase().contains(canon) && forms.any { qLower.contains(it) || userQuery.contains(it) }
+                }
+        }
+        val apps = (prioritized + allApps).distinctBy { it.packageName }.take(15)
         val acc = AgentAccessibilityService.status.value
         val screenTree = if (acc.isServiceConnected && !acc.privacyBlinded) {
-            AgentAccessibilityService.instance?.inspectCurrentUiTreeSummary()?.take(900).orEmpty()
+            AgentAccessibilityService.instance?.inspectCurrentUiTreeSummary()?.take(450).orEmpty()
         } else ""
 
         return buildString {
-            appendLine("## Device Control & Virtual Hands Context")
-            appendLine("Accessibility Virtual Hands: ${if (acc.isServiceConnected) "CONNECTED (activePkg=${acc.activePackage})" else "NOT ENABLED"}")
-            appendLine("ClawOS Tabs: COMMAND, ORGANS, BROWSER, GUARD, HEALTH, MEMORY, SETTINGS")
+            appendLine("## Device Control")
+            appendLine("Accessibility: ${if (acc.isServiceConnected) "ON(pkg=${acc.activePackage})" else "OFF"}")
             if (apps.isNotEmpty()) {
-                appendLine("Installed Apps (sample): " + apps.joinToString(", ") { "${it.label}(${it.packageName})" })
+                appendLine("Apps: " + apps.joinToString(", ") { "${it.label}(${it.packageName})" })
             }
             if (screenTree.isNotBlank()) {
-                appendLine("Current Active Screen UI Tree:")
+                appendLine("ActiveUI:")
                 appendLine(screenTree)
             }
         }
+    }
+
+    /**
+     * Sub-10ms deterministic intent matcher for natural Bengali / Banglish / English
+     * device commands without paying a multi-second cloud LLM round-trip.
+     */
+    fun tryExecuteFastNaturalAction(normalizedInput: String): Pair<String, String>? {
+        val trimmed = normalizedInput.trim()
+        val lower = trimmed.lowercase()
+
+        // Never hijack genuine analytical questions or creative writing requests
+        val isAnalyticalOrChat = trimmed.contains("?") || listOf(
+            "কীভাবে", "কিভাবে", "কেন", "কীভাবে", "লিখে দাও", "গল্প", "বুঝিয়ে", "ব্যাখ্যা",
+            "পরামর্শ", "ভাবো", "বলো তো", "how to", "why ", "what is", "explain", "write a", "tell me about"
+        ).any { lower.contains(it) || trimmed.contains(it) }
+        if (isAnalyticalOrChat) return null
+
+        val acc = AgentAccessibilityService.instance
+
+        // 1. Facebook Post / Status shortcut
+        if ((lower.contains("facebook") || trimmed.contains("ফেসবুক")) &&
+            (lower.contains("post") || trimmed.contains("পোস্ট") || trimmed.contains("স্ট্যাটাস") ||
+                lower.contains("write") || trimmed.contains("লেখা"))
+        ) {
+            val currentPkg = AgentAccessibilityService.status.value.activePackage
+            if (acc != null && currentPkg.contains("facebook", ignoreCase = true)) {
+                acc.clickElementWithSelfHealing("What's on your mind")
+                return "ফেসবুকের পোস্ট লেখার অপশন ওপেন করছি, বস!" to "Virtual Hands: Tap Facebook post composer"
+            }
+            val (ok, note) = openApp("facebook")
+            if (ok) {
+                if (acc != null) {
+                    acc.clickElementWithSelfHealing("What's on your mind")
+                }
+                return "ফেসবুক ওপেন করে পোস্ট লেখার অপশন চালু করছি, বস!" to "$note + Composer trigger"
+            }
+        }
+
+        // 2. YouTube quick search
+        if ((lower.contains("youtube") || trimmed.contains("ইউটিউব")) &&
+            (lower.contains("search") || lower.contains("play") || trimmed.contains("খোঁজো") ||
+                trimmed.contains("সার্চ") || trimmed.contains("চালাও"))
+        ) {
+            val cleanQuery = trimmed
+                .replace(Regex("(?i)(on youtube|youtube|ইউটিউবে|ইউটিউব|search for|search|play|খোঁজো|সার্চ করো|সার্চ|চালাও|দাও|করে)"), " ")
+                .trim()
+            if (cleanQuery.isNotBlank()) {
+                val ytIntent = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val ok = runCatching { context.startActivity(ytIntent) }.isSuccess
+                if (ok) return "ইউটিউবে '$cleanQuery' সার্চ করছি, বস!" to "YouTube search: $cleanQuery"
+            }
+        }
+
+        // 3. Direct Navigation / Scroll / Popup dismissal anywhere in short imperative
+        when {
+            lower == "back" || lower.contains("go back") || trimmed.contains("ব্যাক করো") ||
+                trimmed == "ব্যাক" || trimmed.contains("পিছনে যাও") -> {
+                val ok = acc?.performNavigationAction("back") ?: false
+                return (if (ok) "ব্যাক করা হয়েছে, বস।" else "ব্যাক করতে Accessibility চালু করুন।") to "Global Back"
+            }
+            lower == "home" || lower.contains("go home") || lower.contains("home screen") ||
+                trimmed.contains("হোম স্ক্রিন") || trimmed.contains("হোমে যাও") -> {
+                val ok = acc?.performNavigationAction("home") ?: false
+                return (if (ok) "হোম স্ক্রিনে যাওয়া হয়েছে।" else "হোম নেভিগেশনের জন্য Accessibility চালু করুন।") to "Global Home"
+            }
+            lower.contains("recents") || trimmed.contains("রিসেন্ট অ্যাপ") -> {
+                val ok = acc?.performNavigationAction("recents") ?: false
+                return (if (ok) "রিসেন্ট অ্যাপস খোলা হয়েছে।" else "Accessibility চালু করুন।") to "Global Recents"
+            }
+            lower.contains("scroll down") || trimmed.contains("নিচে স্ক্রল") || trimmed.contains("নিচে নামো") -> {
+                val ok = acc?.performScroll("down") ?: false
+                return (if (ok) "নিচে স্ক্রল করেছি।" else "স্ক্রল করতে Accessibility চালু করুন।") to "Scroll down"
+            }
+            lower.contains("scroll up") || trimmed.contains("উপরে স্ক্রল") || trimmed.contains("উপরে উঠো") -> {
+                val ok = acc?.performScroll("up") ?: false
+                return (if (ok) "উপরে স্ক্রল করেছি।" else "স্ক্রল করতে Accessibility চালু করুন।") to "Scroll up"
+            }
+            lower.contains("dismiss popup") || lower.contains("close popup") ||
+                trimmed.contains("পপআপ বন্ধ") || trimmed.contains("অ্যাড কাটো") -> {
+                val count = acc?.dismissPopupsHumanLike() ?: 0
+                return "স্ক্রিনের ${count}টি পপআপ সরানো হয়েছে।" to "Dismissed $count popups"
+            }
+        }
+
+        // 4. Settings sub-section launch (even in multi-word natural Bengali/Banglish sentences)
+        val hasActionVerb = listOf(
+            "open", "launch", "start", "show", "go to", "turn on", "enable", "check",
+            "খোলো", "খুলে দাও", "খুলো", "ওপেন", "চালু", "যাও", "দেখাও", "অন করো"
+        ).any { lower.contains(it) || trimmed.contains(it) }
+
+        if (hasActionVerb && (lower.contains("setting") || trimmed.contains("সেটিংস") ||
+                lower.contains("wifi") || trimmed.contains("ওয়াইফাই") || trimmed.contains("ওয়াইফাই") ||
+                lower.contains("bluetooth") || trimmed.contains("ব্লুটুথ") ||
+                lower.contains("accessibility") || trimmed.contains("অ্যাক্সেসিবিলিটি"))
+        ) {
+            val (ok, note) = openSystemSettings(trimmed)
+            if (ok) return "$note — ওপেন করেছি, বস।" to note
+        }
+
+        // 5. Fast App Launcher (matches aliases or any installed app + launch verb, e.g. "ফেসবুকটা একটু ওপেন করে দাও")
+        if (hasActionVerb || trimmed.split(Regex("\\s+")).size <= 3) {
+            val matchedAlias = APP_ALIASES.entries.firstOrNull { (canonical, forms) ->
+                lower.contains(canonical) || forms.any { lower.contains(it) || trimmed.contains(it) }
+            }
+            if (matchedAlias != null) {
+                val (ok, note) = openApp(matchedAlias.key)
+                if (ok) return "${matchedAlias.key.replaceFirstChar { it.uppercase() }} ওপেন করেছি, বস!" to note
+            }
+            if (hasActionVerb) {
+                val candidateApp = getInstalledLaunchableApps().firstOrNull { app ->
+                    app.label.length >= 3 && lower.contains(app.label.lowercase())
+                }
+                if (candidateApp != null) {
+                    val (ok, note) = openApp(candidateApp.label, candidateApp.packageName)
+                    if (ok) return "${candidateApp.label} ওপেন করেছি, বস!" to note
+                }
+            }
+        }
+
+        return null
     }
 
     fun findBestMatchingApp(query: String): InstalledAppEntry? {
@@ -394,12 +524,12 @@ class DeviceActionEngine(private val context: Context) {
                 "open_app" -> {
                     val (_, note) = openApp(step.target, step.packageName.ifBlank { null })
                     logs.add(note)
-                    kotlinx.coroutines.delay(1300L)
+                    kotlinx.coroutines.delay(450L)
                 }
                 "open_settings" -> {
                     val (_, note) = openSystemSettings(step.target)
                     logs.add(note)
-                    kotlinx.coroutines.delay(900L)
+                    kotlinx.coroutines.delay(300L)
                 }
                 "tap_ui" -> {
                     if (acc == null) {
@@ -407,7 +537,7 @@ class DeviceActionEngine(private val context: Context) {
                     } else {
                         acc.clickElementWithSelfHealing(step.target)
                         logs.add("Tap '${step.target}'")
-                        kotlinx.coroutines.delay(900L)
+                        kotlinx.coroutines.delay(220L)
                     }
                 }
                 "type_ui" -> {
@@ -416,18 +546,18 @@ class DeviceActionEngine(private val context: Context) {
                     } else {
                         val ok = acc.typeTextOnActiveScreen(step.text, step.target.ifBlank { null }, step.submit)
                         logs.add(if (ok) "Typed '${step.text}'" else "Type failed")
-                        kotlinx.coroutines.delay(700L)
+                        kotlinx.coroutines.delay(150L)
                     }
                 }
                 "scroll" -> {
                     acc?.performScroll(step.direction.ifBlank { step.target }.ifBlank { "down" })
                     logs.add("Scroll ${step.direction.ifBlank { "down" }}")
-                    kotlinx.coroutines.delay(650L)
+                    kotlinx.coroutines.delay(180L)
                 }
                 "global_nav" -> {
                     acc?.performNavigationAction(step.target)
                     logs.add("Nav ${step.target}")
-                    kotlinx.coroutines.delay(650L)
+                    kotlinx.coroutines.delay(180L)
                 }
                 "torch" -> {
                     val on = !step.target.equals("off", ignoreCase = true)
@@ -435,7 +565,7 @@ class DeviceActionEngine(private val context: Context) {
                     logs.add("Torch ${if (on) "ON" else "OFF"}")
                 }
                 "wait" -> {
-                    kotlinx.coroutines.delay(1200L)
+                    kotlinx.coroutines.delay(400L)
                 }
             }
         }

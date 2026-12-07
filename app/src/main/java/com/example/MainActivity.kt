@@ -175,9 +175,9 @@ private fun ClawOSRoot(
     }
 
     val voiceAudioPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) vm.importVoiceAudioFile(uri)
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.importVoiceAudioFiles(uris)
     }
 
     val faceEnrollPhotoPicker = rememberLauncherForActivityResult(
@@ -199,6 +199,12 @@ private fun ClawOSRoot(
             vm.importPersonalFileTile(uri, pendingDocTileTitle)
             pendingDocTileTitle = null
         }
+    }
+
+    val localModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) vm.importLocalModel(uri)
     }
 
     val providers by vm.providers.collectAsStateWithLifecycle()
@@ -232,6 +238,7 @@ private fun ClawOSRoot(
     val notifListenerConnected by vm.notifListenerConnected.collectAsStateWithLifecycle()
     val heartbeatStatus by vm.heartbeatStatus.collectAsStateWithLifecycle()
     val antiTheftState by vm.antiTheftState.collectAsStateWithLifecycle()
+    val localLlmState by vm.localLlmState.collectAsStateWithLifecycle()
 
     LaunchedEffect(requestedTab) {
         val target = requestedTab ?: return@LaunchedEffect
@@ -331,6 +338,7 @@ private fun ClawOSRoot(
                         pendingActionPlan = pendingActionPlan,
                         mobileGuardPrompt = mobileGuardPrompt,
                         hasAnyApiKey = container.vaultManager.hasAnyConfiguredApiKey(),
+                        localLlmState = localLlmState,
                         onSendCommand = { text, bypass -> vm.sendCommand(text, bypassMobileGuard = bypass) },
                         onCancelCommand = vm::cancelCommand,
                         onStartVoiceInput = { runWithMicPermission { vm.startListening("bn-BD") } },
@@ -353,8 +361,10 @@ private fun ClawOSRoot(
                         onPickVoiceAudioFile = { voiceAudioPicker.launch(arrayOf("audio/*")) },
                         onVerifyVoice = { runWithMicPermission { vm.verifyVoice() } },
                         onClearVoiceprints = vm::clearVoiceprints,
+                        onRemoveVoiceprintPart = vm::removeVoiceprintPart,
                         onToggleVoiceLock = vm::toggleVoiceLock,
                         onToggleHandsFreeWake = vm::toggleHandsFreeWake,
+                        onToggleSilentAlwaysOn = vm::toggleSilentAlwaysOn,
                         onToggleContinuousVoice = vm::toggleContinuousVoiceChat,
                         onStartListening = { lang -> runWithMicPermission { vm.startListening(lang) } },
                         onStopVoice = vm::stopVoice,
@@ -461,6 +471,9 @@ private fun ClawOSRoot(
                         identityBusy = identityBusy,
                         identityStatus = identityStatus,
                         voiceSamplesCount = voiceState.enrolledSamplesCount,
+                        voicePartsCount = voiceState.voiceprintParts.size,
+                        isBatchImportingVoice = voiceState.isBatchImporting,
+                        voiceImportProgress = voiceState.importProgressLabel,
                         faceSamplesCount = cameraState.enrolledFacesCount,
                         onPickVoiceAudioFile = { voiceAudioPicker.launch(arrayOf("audio/*")) },
                         onPickFaceEnrollPhoto = {
@@ -493,8 +506,15 @@ private fun ClawOSRoot(
                         githubTokenInitial = vm.getGithubToken(),
                         otaStatus = otaStatus,
                         crashes = crashes,
+                        localLlmState = localLlmState,
+                        localModelCatalog = vm.getLocalModelCatalog(),
                         getApiKey = vm::getApiKey,
                         getLatestCrashText = vm::getLatestCrashText,
+                        onDownloadLocalModel = vm::downloadLocalModel,
+                        onCancelLocalDownload = vm::cancelLocalModelDownload,
+                        onPickLocalModelFile = { localModelPicker.launch(arrayOf("*/*")) },
+                        onReloadLocalModel = vm::reloadLocalModel,
+                        onUnloadLocalModel = vm::unloadLocalModel,
                         onUpsertProvider = vm::upsertProvider,
                         onAddCustomProvider = vm::addCustomProvider,
                         onDeleteCustomProvider = vm::deleteCustomProvider,

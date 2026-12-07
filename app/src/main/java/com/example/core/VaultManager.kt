@@ -35,7 +35,8 @@ enum class ProviderProtocol {
     GEMINI,
     OPENAI_COMPAT,
     ANTHROPIC,
-    HUGGINGFACE
+    HUGGINGFACE,
+    LOCAL_LITERT
 }
 
 data class AIProviderConfig(
@@ -119,6 +120,18 @@ class VaultManager(private val context: Context) {
 
     private fun defaultProviders(): List<AIProviderConfig> = listOf(
         AIProviderConfig(
+            id = "local_litert_2b",
+            name = "On-Device 2B-3B AI (LiteRT-LM)",
+            baseUrl = "on-device://litert-lm",
+            modelName = "gemma-4-E2B-it.litertlm",
+            tier = ProviderTier.FREE,
+            protocol = ProviderProtocol.LOCAL_LITERT,
+            enabled = true,
+            priority = 0,
+            supportsVision = false,
+            supportsSearchGrounding = false
+        ),
+        AIProviderConfig(
             id = "firebase_gemini_auto",
             name = "Gemini Auto (Built-in Free)",
             baseUrl = "firebase-ai-logic",
@@ -126,7 +139,7 @@ class VaultManager(private val context: Context) {
             tier = ProviderTier.FREE,
             protocol = ProviderProtocol.FIREBASE_AI,
             enabled = true,
-            priority = 0,
+            priority = 1,
             supportsVision = true,
             supportsSearchGrounding = true
         ),
@@ -257,6 +270,11 @@ class VaultManager(private val context: Context) {
                 )
             }
         }.getOrElse { defaultProviders() }.toMutableList()
+        if (parsed.none { it.protocol == ProviderProtocol.LOCAL_LITERT }) {
+            val localDefault = defaultProviders().first { it.protocol == ProviderProtocol.LOCAL_LITERT }
+            parsed.add(0, localDefault)
+            saveProvidersList(parsed)
+        }
         if (parsed.none { it.protocol == ProviderProtocol.FIREBASE_AI }) {
             val builtIn = defaultProviders().first { it.protocol == ProviderProtocol.FIREBASE_AI }
             parsed.add(0, builtIn)
@@ -317,9 +335,20 @@ class VaultManager(private val context: Context) {
     }
 
     fun hasAnyConfiguredApiKey(): Boolean {
-        return _providers.value.any {
+        val hasLocalModel = getLocalModelPath().let { it.isNotBlank() && File(it).exists() }
+        return hasLocalModel || _providers.value.any {
             it.enabled && (it.protocol == ProviderProtocol.FIREBASE_AI || getApiKey(it.id).isNotBlank())
         }
+    }
+
+    fun getLocalModelPath(): String = prefs.getString("local_litert_model_path", "").orEmpty().trim()
+    fun saveLocalModelPath(path: String) {
+        prefs.edit().putString("local_litert_model_path", path.trim()).apply()
+    }
+
+    fun getLocalModelId(): String = prefs.getString("local_litert_model_id", "gemma-4-e2b").orEmpty().ifBlank { "gemma-4-e2b" }
+    fun saveLocalModelId(id: String) {
+        prefs.edit().putString("local_litert_model_id", id.trim()).apply()
     }
 
     private fun loadProfile() {
@@ -391,6 +420,13 @@ class VaultManager(private val context: Context) {
 
     fun saveVoiceprintsJson(json: String) {
         prefs.edit().putString("owner_voiceprints_json", json).apply()
+    }
+
+    fun getVoiceprintPartsJson(): String =
+        prefs.getString("owner_voiceprint_parts_json", "[]").orEmpty().ifBlank { "[]" }
+
+    fun saveVoiceprintPartsJson(json: String) {
+        prefs.edit().putString("owner_voiceprint_parts_json", json).apply()
     }
 
     fun getFaceEmbeddingJson(): String =
@@ -493,6 +529,11 @@ class VaultManager(private val context: Context) {
     fun isContinuousVoiceChatEnabled(): Boolean = prefs.getBoolean("continuous_voice_chat_enabled", true)
     fun setContinuousVoiceChatEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("continuous_voice_chat_enabled", enabled).apply()
+    }
+
+    fun isSilentWakeEnabled(): Boolean = prefs.getBoolean("silent_always_on_wake", true)
+    fun setSilentWakeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("silent_always_on_wake", enabled).apply()
     }
 
     fun getVoiceprintSchemaVersion(): Int = prefs.getInt("voiceprint_schema_version", 1)

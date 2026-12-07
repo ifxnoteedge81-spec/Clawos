@@ -1,12 +1,17 @@
 package com.example.browser
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.content.ContextCompat
 import com.example.core.VaultManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,7 +34,8 @@ data class WebAgentState(
 
 class StealthWebViewManager(
     private val context: Context,
-    private val vaultManager: VaultManager
+    private val vaultManager: VaultManager,
+    private val onWebViewMicStateChanged: ((Boolean) -> Unit)? = null
 ) {
 
     private val _state = MutableStateFlow(WebAgentState())
@@ -58,9 +64,26 @@ class StealthWebViewManager(
             useWideViewPort = true
         }
         webView.addJavascriptInterface(ClawDomBridge(), "ClawDomBridge")
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                val req = request ?: return
+                val wantsAudio = req.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)
+                if (wantsAudio && ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    onWebViewMicStateChanged?.invoke(true)
+                    req.grant(req.resources)
+                } else {
+                    req.deny()
+                }
+            }
+        }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString().orEmpty()
+                onWebViewMicStateChanged?.invoke(false)
                 checkUrlForHumanHandover(url)
                 return false
             }
@@ -79,6 +102,7 @@ class StealthWebViewManager(
     }
 
     fun loadUrl(url: String) {
+        onWebViewMicStateChanged?.invoke(false)
         val clean = if (url.startsWith("http://") || url.startsWith("https://")) url else "https://$url"
         _state.value = _state.value.copy(
             currentUrl = clean,

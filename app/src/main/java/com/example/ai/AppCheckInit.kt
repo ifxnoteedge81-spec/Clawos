@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
@@ -16,10 +17,33 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+@Synchronized
+fun ensureFirebaseInitialized(context: Context): Boolean {
+    return try {
+        val appContext = context.applicationContext ?: context
+        if (FirebaseApp.getApps(appContext).isNotEmpty()) {
+            return true
+        }
+        val initialized = FirebaseApp.initializeApp(appContext)
+        if (initialized != null || FirebaseApp.getApps(appContext).isNotEmpty()) {
+            return true
+        }
+        val options = FirebaseOptions.fromResource(appContext)
+        if (options != null) {
+            FirebaseApp.initializeApp(appContext, options)
+        }
+        FirebaseApp.getApps(appContext).isNotEmpty()
+    } catch (e: Exception) {
+        Log.w(TAG, "FirebaseApp initialization unavailable: ${e.message}")
+        false
+    }
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        if (!ensureFirebaseInitialized(context)) {
+            Log.w(TAG, "Skipping App Check setup: FirebaseApp resources not present in this build.")
+            return
         }
 
         if (BuildConfig.DEBUG) {

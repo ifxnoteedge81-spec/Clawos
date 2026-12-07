@@ -15,6 +15,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
 import com.example.ai.AgentExecutionResult
+import com.example.ai.LocalLlmModelSpec
+import com.example.ai.LocalLlmState
 import com.example.ai.NetworkStatus
 import com.example.ai.PendingActionPlan
 import com.example.core.AIProviderConfig
@@ -97,6 +99,7 @@ class MainViewModel(
     val notifListenerConnected: StateFlow<Boolean> = ClawNotificationListenerService.isConnected
     val heartbeatStatus: StateFlow<HeartbeatStatus> = AgentForegroundService.status
     val antiTheftState: StateFlow<AntiTheftState> = container.remoteCommandService.state
+    val localLlmState: StateFlow<LocalLlmState> = container.localLlmEngine.state
 
     val transcripts: StateFlow<List<TranscriptEntity>> = container.memoryManager.recentTranscripts
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -150,6 +153,11 @@ class MainViewModel(
         container.sensorHealthManager.refreshSystemSnapshot()
         _networkStatus.value = container.aiRouterManager.getNetworkStatus()
         _permissionChecklist.value = buildChecklist()
+        if (hasMicPermission() && container.vaultManager.isHandsFreeWakeEnabled() &&
+            !AgentForegroundService.status.value.isRunning
+        ) {
+            runCatching { AgentForegroundService.start(context) }
+        }
         container.voiceEngine.ensureWakeMonitorIfReady()
     }
 
@@ -401,6 +409,12 @@ class MainViewModel(
     }
 
     fun getApiKey(providerId: String): String = container.vaultManager.getApiKey(providerId)
+    fun getLocalModelCatalog(): List<LocalLlmModelSpec> = container.localLlmEngine.getModelCatalog()
+    fun downloadLocalModel(spec: LocalLlmModelSpec) = container.localLlmEngine.downloadModel(spec)
+    fun cancelLocalModelDownload() = container.localLlmEngine.cancelDownload()
+    fun importLocalModel(uri: Uri) = container.localLlmEngine.importModelFromUri(uri)
+    fun reloadLocalModel() = container.localLlmEngine.loadSavedOrDetectedModel()
+    fun unloadLocalModel(deleteFile: Boolean) = container.localLlmEngine.unloadModel(deleteFile)
 
     fun upsertProvider(config: AIProviderConfig, apiKey: String?) {
         container.vaultManager.upsertProvider(config, apiKey)
@@ -625,8 +639,15 @@ class MainViewModel(
     fun enrollVoice(env: String) = container.voiceEngine.enrollOwnerVoiceSample(env)
     fun verifyVoice() = container.voiceEngine.verifyOwnerVoiceGate()
     fun clearVoiceprints() = container.voiceEngine.clearVoiceprints()
+    fun removeVoiceprintPart(partId: String) = container.voiceEngine.removeVoiceprintPart(partId)
     fun toggleVoiceLock(enabled: Boolean) = container.voiceEngine.setVoiceLockEnabled(enabled)
-    fun toggleHandsFreeWake(enabled: Boolean) = container.voiceEngine.setHandsFreeWakeEnabled(enabled)
+    fun toggleHandsFreeWake(enabled: Boolean) {
+        container.voiceEngine.setHandsFreeWakeEnabled(enabled)
+        if (enabled && hasMicPermission() && !AgentForegroundService.status.value.isRunning) {
+            runCatching { AgentForegroundService.start(context) }
+        }
+    }
+    fun toggleSilentAlwaysOn(enabled: Boolean) = container.voiceEngine.setSilentAlwaysOn(enabled)
     fun toggleContinuousVoiceChat(enabled: Boolean) = container.voiceEngine.setContinuousConversationEnabled(enabled)
     fun startListening(lang: String) = container.voiceEngine.startHandsFreeListening(lang, fromWakeMonitor = false, skipWakeWordCheck = true)
     fun stopVoice() = container.voiceEngine.interruptAllVoice()
@@ -667,6 +688,7 @@ class MainViewModel(
     fun trimVideoUri(uri: Uri) = container.cameraVisionManager.trimClipWithMedia3(uri)
 
     fun importVoiceAudioFile(uri: Uri) = container.voiceEngine.importAudioVoiceprintFromUri(uri)
+    fun importVoiceAudioFiles(uris: List<Uri>) = container.voiceEngine.importAudioVoiceprintsFromUris(uris)
 
     fun importPersonalFileTile(uri: Uri, customTitle: String? = null) {
         viewModelScope.launch {

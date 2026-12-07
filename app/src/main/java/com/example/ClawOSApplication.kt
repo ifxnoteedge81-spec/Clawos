@@ -2,6 +2,8 @@ package com.example
 
 import android.app.Application
 import com.example.ai.AIRouterManager
+import com.example.ai.LocalLlmEngine
+import com.example.ai.ensureFirebaseInitialized
 import com.example.browser.StealthWebViewManager
 import com.example.comms.CallOrchestrator
 import com.example.core.CrashCatcher
@@ -33,13 +35,20 @@ class AppContainer(application: Application) {
     )
     val skillManager = SkillManager(application)
     val sensorHealthManager = SensorHealthManager(application)
+    val localLlmEngine = LocalLlmEngine(
+        context = application,
+        vaultManager = vaultManager
+    ).apply {
+        preloadSavedModelIfPresent()
+    }
     val aiRouterManager = AIRouterManager(
         context = application,
         laneQueue = laneQueue,
         vaultManager = vaultManager,
         memoryManager = memoryManager,
         skillManager = skillManager,
-        sensorHealthManager = sensorHealthManager
+        sensorHealthManager = sensorHealthManager,
+        localLlmEngine = localLlmEngine
     )
     val ownerIdentityEngine = OwnerIdentityEngine(
         context = application,
@@ -69,7 +78,8 @@ class AppContainer(application: Application) {
     )
     val stealthWebViewManager = StealthWebViewManager(
         context = application,
-        vaultManager = vaultManager
+        vaultManager = vaultManager,
+        onWebViewMicStateChanged = { active -> voiceEngine.setExternalWebViewMicActive(active) }
     )
 
     // Phase 3 Comms & Anti-Theft Guard
@@ -95,6 +105,7 @@ class ClawOSApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ensureFirebaseInitialized(this)
         container = AppContainer(this)
     }
 }

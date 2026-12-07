@@ -479,16 +479,16 @@ class MemoryManager(
         }
     }
 
-    fun buildContextPromptBlock(recentTurnsLimit: Int = 8): String {
-        val soul = if (soulFile.exists()) soulFile.readText().take(1600) else ""
-        val user = if (userFile.exists()) userFile.readText().take(800) else ""
-        val dossier = if (dossierFile.exists()) dossierFile.readText().take(2000) else ""
-        val mem = if (memoryFile.exists()) memoryFile.readText().take(1200) else ""
+    fun buildContextPromptBlock(recentTurnsLimit: Int = 4): String {
+        val soul = if (soulFile.exists()) soulFile.readText().take(650) else ""
+        val user = if (userFile.exists()) userFile.readText().take(360) else ""
+        val dossier = if (dossierFile.exists()) dossierFile.readText().take(550) else ""
+        val mem = if (memoryFile.exists()) memoryFile.readText().take(420) else ""
         val recent = if (historyFile.exists()) {
             historyFile.readLines().filter { it.isNotBlank() }.takeLast(recentTurnsLimit).mapNotNull { line ->
                 runCatching {
                     val obj = JSONObject(line)
-                    "${obj.optString("role").uppercase(Locale.US)}: ${obj.optString("content").take(260)}"
+                    "${obj.optString("role").uppercase(Locale.US)}: ${obj.optString("content").take(140)}"
                 }.getOrNull()
             }.joinToString("\n")
         } else ""
@@ -501,11 +501,13 @@ class MemoryManager(
                 appendLine()
                 appendLine(dossier)
             }
-            appendLine()
-            appendLine(mem)
+            if (mem.isNotBlank()) {
+                appendLine()
+                appendLine(mem)
+            }
             if (recent.isNotBlank()) {
                 appendLine()
-                appendLine("## Recent Session Transcript")
+                appendLine("## Recent Chat")
                 appendLine(recent)
             }
         }

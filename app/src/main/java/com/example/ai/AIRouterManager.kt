@@ -94,13 +94,14 @@ class AIRouterManager(
     private val vaultManager: VaultManager,
     private val memoryManager: MemoryManager,
     private val skillManager: SkillManager,
-    private val sensorHealthManager: SensorHealthManager
+    private val sensorHealthManager: SensorHealthManager,
+    private val localLlmEngine: LocalLlmEngine? = null
 ) {
 
     companion object {
         private const val TAG = "AIRouterManager"
-        private const val PRIMARY_TIMEOUT_MS = 12_000L
-        private const val FALLBACK_TIMEOUT_MS = 18_000L
+        private const val PRIMARY_TIMEOUT_MS = 7_000L
+        private const val FALLBACK_TIMEOUT_MS = 12_000L
         private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
@@ -253,9 +254,29 @@ class AIRouterManager(
 
         val profile = vaultManager.profile.value
         val net = getNetworkStatus()
+        val health = sensorHealthManager.health.value
 
-        // 2. Offline Basic Mode
+        // 2. Offline Mode: Use Built-in On-Device 2B-3B AI if loaded, else static offline helper
         if (profile.offlineModeForced || !net.isOnline) {
+            val localEngine = localLlmEngine
+            if (localEngine != null && localEngine.state.value.modelReady && !requireVision) {
+                val localProvider = vaultManager.providers.value.firstOrNull {
+                    it.protocol == ProviderProtocol.LOCAL_LITERT && it.enabled
+                }
+                if (localProvider != null) {
+                    val localPrompt = buildCompactSystemContext(normalized, health, forLocalEngine = true)
+                    val localAttempt = localEngine.generateReply(localPrompt, normalized)
+                    if (localAttempt.isSuccess) {
+                        return@enqueue finalizeAiReply(
+                            rawReply = localAttempt.getOrThrow(),
+                            provider = localProvider,
+                            systemContext = localPrompt,
+                            normalized = normalized,
+                            heavyNotice = ""
+                        )
+                    }
+                }
+            }
             val offlineReply = buildOfflineFallbackReply(normalized)
             memoryManager.recordTurn("assistant", offlineReply, "Offline Basic Mode", 0)
             _lastActiveRoute.value = "Offline Basic Mode"
@@ -291,7 +312,6 @@ class AIRouterManager(
         }
 
         // 5. Battery Thermal & <15% Guard notice
-        val health = sensorHealthManager.health.value
         val heavyNotice = if (health.pauseHeavyMediaTasks && requireVision) {
             "Battery below 15% (not charging): heavy CameraX/Media3 tasks paused; executing text-only AI reasoning.\n\n"
         } else if (health.isThermalWarning) {
@@ -300,10 +320,10 @@ class AIRouterManager(
             ""
         }
 
-        // 6. Auto Free-to-Paid Smart Routing
+        // 6. Auto On-Device-2B -> Free -> Paid Smart Routing
         val orderedProviders = buildOrderedCandidateList(requireVision = requireVision && !health.pauseHeavyMediaTasks)
         if (orderedProviders.isEmpty()) {
-            val reason = "No AI provider enabled or configured. Open Settings -> AI Providers to enable Gemini Auto or add a Gemini/Groq/OpenRouter key."
+            val reason = "No AI provider active. Download a 2B-3B on-device model or add a Gemini/Groq/OpenRouter API key in Settings."
             memoryManager.recordTurn("assistant", reason, "AI Router", 0)
             return@enqueue AgentExecutionResult.BlockedByGuard(
                 reason = reason,
@@ -311,33 +331,37 @@ class AIRouterManager(
             )
         }
 
-        val systemContext = buildString {
-            appendLine(memoryManager.buildContextPromptBlock())
-            val skillBlock = skillManager.resolveMatchingSkillsContext(normalized)
-            if (skillBlock.isNotBlank()) {
-                appendLine()
-                appendLine(skillBlock)
-            }
-            appendLine()
-            appendLine(actionEngine.buildContextSummaryForPrompt())
-            appendLine()
-            appendLine("## Intelligent Conversational Behavior & Virtual Hands Protocol")
-            appendLine("- Respond naturally like an intelligent personal co-pilot in the owner's language (Bengali, Banglish, or English).")
-            appendLine("- Analyze the owner's full request, offer brief proactive advice when a better approach exists, and ask confirmation (`\"confirm_needed\": true`) before executing multi-step or sensitive phone operations.")
-            appendLine("- To control the phone directly, append ONE tag at the very end of your message:")
-            appendLine("<claw_action>{\"action\":\"...\",\"target\":\"...\",\"package\":\"...\",\"text\":\"...\",\"direction\":\"...\",\"submit\":false,\"confirm_needed\":false,\"plan_summary\":\"...\",\"steps\":[...]}</claw_action>")
-            appendLine("- Supported actions: open_app, open_settings (wifi|bluetooth|display|sound|battery|accessibility|apps|location|security|storage|main), tap_ui, type_ui, scroll (up|down|left|right), global_nav (back|home|recents|notifications|quick_settings), dismiss_popups, torch (enabled:true|false), navigate_tab (COMMAND|ORGANS|BROWSER|GUARD|HEALTH|MEMORY|SETTINGS), call_contact, scan_device, open_url, multi_step.")
-            appendLine("- Keep the conversational part before <claw_action> warm, helpful, and natural—never output raw XML instructions to the user.")
-            appendLine()
-            appendLine("## Live Device Telemetry")
-            appendLine("Battery: ${health.batteryPercent}% (${health.batteryTempC}C, charging=${health.isCharging})")
-            appendLine("RAM: ${health.ramUsedMb}/${health.ramTotalMb}MB | Storage Free: ${String.format("%.1f", health.storageFreeGb)}GB")
-            appendLine("Light: ${health.ambientLightLux}lx | Compass: ${health.compassAzimuthDeg}deg ${health.compassCardinal} | PocketNear: ${health.isNearPocket}")
-        }
+        val systemContext = buildCompactSystemContext(normalized, health, forLocalEngine = false)
 
         val failureTrace = mutableListOf<String>()
         for (provider in orderedProviders) {
+            if (provider.protocol == ProviderProtocol.LOCAL_LITERT) {
+                val localEngine = localLlmEngine ?: continue
+                if (!localEngine.state.value.modelReady) continue
+                val localPrompt = buildCompactSystemContext(normalized, health, forLocalEngine = true)
+                val attempt = localEngine.generateReply(localPrompt, normalized)
+                if (attempt.isSuccess) {
+                    return@enqueue finalizeAiReply(
+                        rawReply = attempt.getOrThrow(),
+                        provider = provider,
+                        systemContext = localPrompt,
+                        normalized = normalized,
+                        heavyNotice = heavyNotice
+                    )
+                } else {
+                    val errMsg = attempt.exceptionOrNull()?.message ?: "local inference failed"
+                    failureTrace.add("${provider.name}: $errMsg")
+                    memoryManager.logActivity("AIRouter", "Failover", "${provider.name} failed -> $errMsg")
+                    continue
+                }
+            }
+
             if (provider.protocol == ProviderProtocol.FIREBASE_AI) {
+                if (!ensureFirebaseInitialized(context)) {
+                    Log.w(TAG, "Skipping Firebase AI: FirebaseApp not initialized in this build")
+                    failureTrace.add("${provider.name}: Firebase not initialized in this build")
+                    continue
+                }
                 try {
                     val replyText = invokeFirebaseAiText(provider, systemContext, normalized)
                     return@enqueue finalizeAiReply(
@@ -524,10 +548,48 @@ class AIRouterManager(
         )
     }
 
+    private fun buildCompactSystemContext(
+        normalizedQuery: String,
+        health: com.example.sensors.DeviceHealthSnapshot,
+        forLocalEngine: Boolean
+    ): String {
+        if (forLocalEngine) {
+            return buildString {
+                appendLine("You are ClawOS, a fast, helpful personal Android co-pilot owned by ${vaultManager.profile.value.ownerName}. Reply naturally and concisely in the user's language (Bengali, Banglish, or English).")
+                val deviceCtx = actionEngine.buildContextSummaryForPrompt(normalizedQuery).take(450)
+                if (deviceCtx.isNotBlank()) appendLine(deviceCtx)
+                appendLine("To execute phone actions, end with ONE tag: <claw_action>{\"action\":\"open_app|open_settings|tap_ui|type_ui|scroll|global_nav|torch|call_contact|scan_device\",\"target\":\"...\",\"text\":\"...\"}</claw_action>")
+                appendLine("Battery: ${health.batteryPercent}% | RAM Free: ${(health.ramTotalMb - health.ramUsedMb).coerceAtLeast(0)}MB")
+            }
+        }
+        return buildString {
+            appendLine(memoryManager.buildContextPromptBlock())
+            val skillBlock = skillManager.resolveMatchingSkillsContext(normalizedQuery)
+            if (skillBlock.isNotBlank()) {
+                appendLine()
+                appendLine(skillBlock.take(500))
+            }
+            appendLine()
+            appendLine(actionEngine.buildContextSummaryForPrompt(normalizedQuery))
+            appendLine()
+            appendLine("## Co-Pilot & Virtual Hands")
+            appendLine("Respond naturally and briskly in the owner's language (Bengali, Banglish, or English). Keep replies concise and helpful.")
+            appendLine("To act on the phone, append ONE tag at the end: <claw_action>{\"action\":\"...\",\"target\":\"...\",\"package\":\"...\",\"text\":\"...\",\"direction\":\"...\",\"submit\":false,\"confirm_needed\":false,\"plan_summary\":\"...\",\"steps\":[...]}</claw_action>")
+            appendLine("Actions: open_app, open_settings, tap_ui, type_ui, scroll, global_nav, dismiss_popups, torch, navigate_tab, call_contact, scan_device, open_url, multi_step.")
+            appendLine("Telemetry: Bat ${health.batteryPercent}% (${health.batteryTempC}C), RAM ${health.ramUsedMb}/${health.ramTotalMb}MB, Free ${String.format("%.1f", health.storageFreeGb)}GB.")
+        }
+    }
+
     private fun buildOrderedCandidateList(requireVision: Boolean): List<AIProviderConfig> {
+        val localReady = localLlmEngine?.state?.value?.modelReady == true
+        val firebaseReady = ensureFirebaseInitialized(context)
         val enabled = vaultManager.providers.value.filter {
             it.enabled &&
-                (it.protocol == ProviderProtocol.FIREBASE_AI || vaultManager.getApiKey(it.id).isNotBlank()) &&
+                when (it.protocol) {
+                    ProviderProtocol.LOCAL_LITERT -> localReady
+                    ProviderProtocol.FIREBASE_AI -> firebaseReady
+                    else -> vaultManager.getApiKey(it.id).isNotBlank()
+                } &&
                 (!requireVision || it.supportsVision)
         }
         val freeTier = enabled.filter { it.tier == ProviderTier.FREE }.sortedBy { it.priority }
@@ -803,6 +865,19 @@ class AIRouterManager(
             return resolveCallByName(callTarget)
         }
 
+        // Sub-10ms Fast Natural Command Dispatcher (multi-word Bengali/Banglish/English device actions)
+        val fastHit = actionEngine.tryExecuteFastNaturalAction(normalized)
+        if (fastHit != null) {
+            return AgentExecutionResult.Success(
+                replyText = fastHit.first,
+                providerLabel = "Fast Local Action (<10ms)",
+                tierLabel = "LOCAL",
+                tokensEstimated = 0,
+                usedOfflineEngine = true,
+                executedIntentSummary = fastHit.second
+            )
+        }
+
         return null
     }
 
@@ -951,6 +1026,7 @@ class AIRouterManager(
         useSearchGrounding: Boolean
     ): Result<String> = runCatching {
         when (provider.protocol) {
+            ProviderProtocol.LOCAL_LITERT -> error("Handled via LocalLlmEngine")
             ProviderProtocol.FIREBASE_AI -> error("Use invokeFirebaseAiText for Firebase AI Logic")
             ProviderProtocol.GEMINI -> callGemini(provider, apiKey, systemPrompt, userMessage, useSearchGrounding)
             ProviderProtocol.OPENAI_COMPAT,
@@ -967,42 +1043,58 @@ class AIRouterManager(
         useSearchGrounding: Boolean
     ): String {
         val cleanBase = provider.baseUrl.trimEnd('/')
-        val url = "$cleanBase/models/${provider.modelName}:generateContent?key=$apiKey"
-        val payload = JSONObject().apply {
-            put("systemInstruction", JSONObject().apply {
-                put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
-            })
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("role", "user")
-                put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
-            }))
-            if (useSearchGrounding) {
-                put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
-            }
-        }
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
+        val candidateModels = listOf(
+            provider.modelName,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-2.0-flash"
+        ).map { it.trim() }.filter { it.isNotBlank() }.distinct()
 
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                error("HTTP ${resp.code}: ${raw.take(200)}")
+        val errors = mutableListOf<String>()
+        for (modelId in candidateModels) {
+            val url = "$cleanBase/models/$modelId:generateContent?key=$apiKey"
+            val payload = JSONObject().apply {
+                put("systemInstruction", JSONObject().apply {
+                    put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                })
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+                }))
+                if (useSearchGrounding) {
+                    put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+                }
             }
-            val json = JSONObject(raw)
-            val candidates = json.optJSONArray("candidates") ?: error("Empty Gemini candidates")
-            val first = candidates.getJSONObject(0)
-            val parts = first.getJSONObject("content").getJSONArray("parts")
-            val sb = StringBuilder()
-            for (i in 0 until parts.length()) {
-                val part = parts.getJSONObject(i)
-                if (part.has("text")) sb.append(part.getString("text"))
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    errors.add("$modelId -> HTTP ${resp.code}")
+                    if (resp.code in listOf(404, 429, 500, 502, 503, 504)) {
+                        return@use
+                    }
+                    error("HTTP ${resp.code}: ${raw.take(200)}")
+                }
+                val json = JSONObject(raw)
+                val candidates = json.optJSONArray("candidates") ?: error("Empty Gemini candidates")
+                val first = candidates.getJSONObject(0)
+                val parts = first.getJSONObject("content").getJSONArray("parts")
+                val sb = StringBuilder()
+                for (i in 0 until parts.length()) {
+                    val part = parts.getJSONObject(i)
+                    if (part.has("text")) sb.append(part.getString("text"))
+                }
+                val text = sb.toString().trim()
+                if (text.isBlank()) error("Blank Gemini response")
+                return text
             }
-            val text = sb.toString().trim()
-            if (text.isBlank()) error("Blank Gemini response")
-            return text
         }
+        error("Gemini models busy (${errors.joinToString(", ")})")
     }
 
     private fun callOpenAICompat(
@@ -1179,6 +1271,7 @@ class AIRouterManager(
                 val attempt = withContext(Dispatchers.IO) {
                     runCatching {
                         when (provider.protocol) {
+                            ProviderProtocol.LOCAL_LITERT -> error("Vision unsupported on text-only LiteRT model")
                             ProviderProtocol.FIREBASE_AI -> error("Handled above")
                             ProviderProtocol.GEMINI -> callGeminiVision(provider, apiKey, prompt, base64Image, mimeType)
                             ProviderProtocol.OPENAI_COMPAT,
@@ -1210,31 +1303,47 @@ class AIRouterManager(
         mimeType: String
     ): String {
         val cleanBase = provider.baseUrl.trimEnd('/')
-        val url = "$cleanBase/models/${provider.modelName}:generateContent?key=$apiKey"
-        val payload = JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("role", "user")
-                put("parts", JSONArray().apply {
-                    put(JSONObject().put("text", prompt))
-                    put(JSONObject().put("inlineData", JSONObject().apply {
-                        put("mimeType", mimeType)
-                        put("data", base64Image)
-                    }))
-                })
-            }))
+        val candidateModels = listOf(
+            provider.modelName,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash"
+        ).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        var lastError = "Vision failed"
+        for (modelId in candidateModels) {
+            val url = "$cleanBase/models/$modelId:generateContent?key=$apiKey"
+            val payload = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().put("text", prompt))
+                        put(JSONObject().put("inlineData", JSONObject().apply {
+                            put("mimeType", mimeType)
+                            put("data", base64Image)
+                        }))
+                    })
+                }))
+            }
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    lastError = "HTTP ${resp.code}: ${raw.take(200)}"
+                    if (resp.code in listOf(404, 429, 500, 502, 503, 504)) {
+                        return@use
+                    }
+                    error(lastError)
+                }
+                val json = JSONObject(raw)
+                val parts = json.getJSONArray("candidates").getJSONObject(0)
+                    .getJSONObject("content").getJSONArray("parts")
+                return (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }.trim()
+            }
         }
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("HTTP ${resp.code}: ${raw.take(200)}")
-            val json = JSONObject(raw)
-            val parts = json.getJSONArray("candidates").getJSONObject(0)
-                .getJSONObject("content").getJSONArray("parts")
-            return (0 until parts.length()).joinToString("") { parts.getJSONObject(it).optString("text") }.trim()
-        }
+        error(lastError)
     }
 
     private fun callOpenAIVision(

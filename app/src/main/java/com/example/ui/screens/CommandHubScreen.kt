@@ -66,6 +66,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ai.LocalLlmState
 import com.example.ai.NetworkStatus
 import com.example.ai.PendingActionPlan
 import com.example.core.OwnerVaultProfile
@@ -95,6 +96,7 @@ fun CommandHubScreen(
     pendingActionPlan: PendingActionPlan?,
     mobileGuardPrompt: Pair<String, String>?,
     hasAnyApiKey: Boolean,
+    localLlmState: LocalLlmState = LocalLlmState(),
     onSendCommand: (String, Boolean) -> Unit,
     onCancelCommand: () -> Unit,
     onStartVoiceInput: () -> Unit,
@@ -224,8 +226,13 @@ fun CommandHubScreen(
                                     }
                                 }
                             }
+                            val brainLabel = if (localLlmState.modelReady) {
+                                "2B Local (${localLlmState.activeBackend})"
+                            } else {
+                                lastActiveRoute
+                            }
                             Text(
-                                text = "Owner: ${profile.ownerName} • Route: $lastActiveRoute",
+                                text = "Owner: ${profile.ownerName} • $brainLabel",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -349,6 +356,7 @@ fun CommandHubScreen(
                     ) {
                         val lockReady = voiceState.voiceLockEnabled && voiceState.enrolledSamplesCount > 0
                         val voiceTint = when {
+                            voiceState.micYieldedForExternalApp -> AmberSecondary
                             voiceState.lastVoiceLockPassed == false -> CrimsonError
                             voiceState.isListeningSpeech || voiceState.isConversationActive -> EmeraldSuccess
                             lockReady -> CyanPrimary
@@ -361,12 +369,14 @@ fun CommandHubScreen(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             val titleText = when {
+                                voiceState.micYieldedForExternalApp -> "Mic Paused (External App/Web Active)"
+                                voiceState.isBatchImporting -> "Importing Voice Clips..."
                                 voiceState.isRecordingVoiceprint -> "Enrolling Owner Voice (Speak 3s)..."
                                 voiceState.isListeningSpeech -> if (voiceState.isConversationActive) "Conversation Loop • Listening..." else "Listening..."
                                 voiceState.isSpeaking -> "Speaking Reply..."
                                 voiceState.voiceLockEnabled && voiceState.enrolledSamplesCount == 0 -> "Voice Lock Uncalibrated"
-                                lockReady -> "Owner Voice Lock ON (${voiceState.enrolledSamplesCount})"
-                                else -> "Voice Lock OFF • Open Mic"
+                                lockReady -> "Silent Lock ON (${voiceState.voiceprintParts.size} parts)"
+                                else -> "Silent Standby • Open Mic"
                             }
                             Text(
                                 text = titleText,

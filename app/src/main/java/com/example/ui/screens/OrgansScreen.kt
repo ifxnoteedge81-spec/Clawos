@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
@@ -34,9 +35,12 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,8 +79,10 @@ fun OrgansScreen(
     onPickVoiceAudioFile: () -> Unit,
     onVerifyVoice: () -> Unit,
     onClearVoiceprints: () -> Unit,
+    onRemoveVoiceprintPart: (String) -> Unit,
     onToggleVoiceLock: (Boolean) -> Unit,
     onToggleHandsFreeWake: (Boolean) -> Unit,
+    onToggleSilentAlwaysOn: (Boolean) -> Unit,
     onToggleContinuousVoice: (Boolean) -> Unit,
     onStartListening: (String) -> Unit,
     onStopVoice: () -> Unit,
@@ -145,12 +151,73 @@ fun OrgansScreen(
                     }
                     Text(
                         text = "Audio: ${if (voiceState.bluetoothScoConnected) "Bluetooth" else "Phone Mic & Speaker"} | " +
-                            "Wake: ${if (voiceState.isWakeMonitorActive) "ACTIVE" else if (voiceState.handsFreeWakeEnabled) "Standby" else "OFF"} | " +
-                            "Samples: ${voiceState.enrolledSamplesCount} | Match: ${(voiceState.lastMatchConfidence * 100).toInt()}%",
+                            "Wake: ${
+                                when {
+                                    voiceState.micYieldedForExternalApp -> "YIELDED (External App/Web)"
+                                    voiceState.micYieldedForCall -> "YIELDED (Call)"
+                                    voiceState.isWakeMonitorActive -> "SILENT ACTIVE"
+                                    voiceState.handsFreeWakeEnabled -> "Standby"
+                                    else -> "OFF"
+                                }
+                            } | Parts: ${voiceState.voiceprintParts.size} (${voiceState.enrolledSamplesCount} seg)",
                         fontFamily = MonoFontFamily,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (voiceState.isWakeMonitorActive) EmeraldSuccess else CyanPrimary
+                        color = when {
+                            voiceState.micYieldedForExternalApp -> AmberSecondary
+                            voiceState.isWakeMonitorActive -> EmeraldSuccess
+                            else -> CyanPrimary
+                        }
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val encText = if (voiceState.hardwareNsAvailable || voiceState.hardwareAecAvailable) {
+                            "HW+DSP ENC"
+                        } else {
+                            "DSP ENC"
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = encText,
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldSuccess,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (voiceState.silentAlwaysOn) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "ZERO BEEPS",
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanPrimary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (voiceState.lastMatchConfidence > 0f) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "Match ${(voiceState.lastMatchConfidence * 100).toInt()}%",
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberSecondary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = voiceState.lastStatus,
                         style = MaterialTheme.typography.bodyMedium,
@@ -162,9 +229,9 @@ fun OrgansScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Always-On Wake Call (No BT Needed)")
+                            Text("Always-On Wake + Auto External Mic Yield")
                             Text(
-                                text = "Say 'Hey Claw', 'হ্যালো ক্ল', 'শুনছো', or 'বস' out loud",
+                                text = "Automatically pauses when other apps/websites use mic and resumes on exit",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -172,6 +239,24 @@ fun OrgansScreen(
                         Switch(
                             checked = voiceState.handsFreeWakeEnabled,
                             onCheckedChange = onToggleHandsFreeWake
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Silent Mode (Zero Beeps & No Silencing)")
+                            Text(
+                                text = "Never ducks/silences phone audio or plays chime tones",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = voiceState.silentAlwaysOn,
+                            onCheckedChange = onToggleSilentAlwaysOn
                         )
                     }
                     Row(
@@ -206,7 +291,7 @@ fun OrgansScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { onEnrollVoice("Normal") },
-                            enabled = !voiceState.isRecordingVoiceprint,
+                            enabled = !voiceState.isRecordingVoiceprint && !voiceState.isBatchImporting,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("enroll_voice_button")
@@ -215,7 +300,7 @@ fun OrgansScreen(
                         }
                         OutlinedButton(
                             onClick = onVerifyVoice,
-                            enabled = !voiceState.isRecordingVoiceprint,
+                            enabled = !voiceState.isRecordingVoiceprint && !voiceState.isBatchImporting,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("verify_voice_button")
@@ -228,12 +313,67 @@ fun OrgansScreen(
                     }
                     OutlinedButton(
                         onClick = onPickVoiceAudioFile,
-                        enabled = !voiceState.isRecordingVoiceprint,
+                        enabled = !voiceState.isRecordingVoiceprint && !voiceState.isBatchImporting,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("upload_voice_audio_button")
                     ) {
-                        Text("Upload Voice Audio File (up to 15 min .mp3/.m4a/.wav)")
+                        Text("Upload Multi-Part Voice (Select 5, 7, 10+ Clips)")
+                    }
+                    if (voiceState.isBatchImporting) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        if (voiceState.importProgressLabel.isNotBlank()) {
+                            Text(
+                                text = voiceState.importProgressLabel,
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanPrimary
+                            )
+                        }
+                    }
+                    if (voiceState.voiceprintParts.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Enrolled Voice Parts (${voiceState.voiceprintParts.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AmberSecondary
+                            )
+                            voiceState.voiceprintParts.forEach { part ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = part.label,
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                            Text(
+                                                text = "${part.durationSec}s • ${part.segmentCount} segments",
+                                                fontFamily = MonoFontFamily,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        IconButton(onClick = { onRemoveVoiceprintPart(part.id) }) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Remove voice part",
+                                                tint = CrimsonError
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(

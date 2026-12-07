@@ -63,6 +63,9 @@ fun MemorySkillsScreen(
     identityBusy: Boolean,
     identityStatus: String,
     voiceSamplesCount: Int,
+    voicePartsCount: Int = 0,
+    isBatchImportingVoice: Boolean = false,
+    voiceImportProgress: String = "",
     faceSamplesCount: Int,
     onPickVoiceAudioFile: () -> Unit,
     onPickFaceEnrollPhoto: () -> Unit,
@@ -144,18 +147,18 @@ fun MemorySkillsScreen(
                                 color = CyanPrimary
                             )
                             Text(
-                                text = "Voice: $voiceSamplesCount • Face: $faceSamplesCount • Tiles: ${identityTiles.size}",
+                                text = "Voice: $voicePartsCount parts ($voiceSamplesCount seg) • Face: $faceSamplesCount • Tiles: ${identityTiles.size}",
                                 fontFamily = MonoFontFamily,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = EmeraldSuccess
                             )
                         }
-                        if (identityBusy) {
+                        if (identityBusy || isBatchImportingVoice) {
                             CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
                         }
                     }
                     Text(
-                        text = identityStatus,
+                        text = if (isBatchImportingVoice && voiceImportProgress.isNotBlank()) voiceImportProgress else identityStatus,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -165,14 +168,14 @@ fun MemorySkillsScreen(
                     ) {
                         Button(
                             onClick = onPickVoiceAudioFile,
-                            enabled = !identityBusy,
+                            enabled = !identityBusy && !isBatchImportingVoice,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("mem_upload_voice_button")
                         ) {
                             Icon(Icons.Default.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Voice (10-15m)")
+                            Text("Voice (5-10+)")
                         }
                         Button(
                             onClick = onPickFaceEnrollPhoto,

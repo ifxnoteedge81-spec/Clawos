@@ -78,6 +78,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     // Volume Up -> Volume Down -> Volume Up within 2000ms fail-safe unlock sequence
     private val volumeSequence = ArrayDeque<Pair<Int, Long>>(3)
+    private var lastReportedPackage: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -119,6 +120,10 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         val privacy = privacyGuard.evaluateScreen(pkg, root)
+        if (pkg.isNotBlank() && pkg != lastReportedPackage) {
+            lastReportedPackage = pkg
+            app?.container?.voiceEngine?.onForegroundAppChanged(pkg)
+        }
         _status.value = _status.value.copy(
             privacyBlinded = privacy.isBlinded,
             activePackage = pkg,
@@ -545,7 +550,7 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun humanDelay() {
-        delay(Random.nextLong(600L, 1400L))
+        delay(Random.nextLong(35L, 85L))
     }
 
     private fun dispatchHumanTap(x: Float, y: Float): Boolean {

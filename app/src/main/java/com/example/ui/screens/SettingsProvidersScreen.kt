@@ -22,6 +22,9 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,6 +53,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.ai.LocalLlmModelSpec
+import com.example.ai.LocalLlmState
 import com.example.core.AIProviderConfig
 import com.example.core.CrashRecord
 import com.example.core.OwnerVaultProfile
@@ -70,8 +75,15 @@ fun SettingsProvidersScreen(
     githubTokenInitial: String,
     otaStatus: OtaStatus,
     crashes: List<CrashRecord>,
+    localLlmState: LocalLlmState,
+    localModelCatalog: List<LocalLlmModelSpec>,
     getApiKey: (String) -> String,
     getLatestCrashText: () -> String,
+    onDownloadLocalModel: (LocalLlmModelSpec) -> Unit,
+    onCancelLocalDownload: () -> Unit,
+    onPickLocalModelFile: () -> Unit,
+    onReloadLocalModel: () -> Unit,
+    onUnloadLocalModel: (Boolean) -> Unit,
     onUpsertProvider: (AIProviderConfig, String?) -> Unit,
     onAddCustomProvider: (String, String, String, ProviderTier, String) -> Unit,
     onDeleteCustomProvider: (String) -> Unit,
@@ -120,10 +132,138 @@ fun SettingsProvidersScreen(
                         color = CyanPrimary
                     )
                     Text(
-                        text = "Free-tier providers auto-run first; Paid providers trigger only on 429/exhaustion.",
+                        text = "Built-in 2B-3B On-Device LLM + Free Cloud Auto-Failover.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        // Built-In On-Device 2B-3B AI (LiteRT-LM) Card
+        item {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Default.Memory, contentDescription = null, tint = CyanPrimary)
+                            Text(
+                                text = "Built-In 2B–3B AI Engine (Offline)",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                        Surface(
+                            color = if (localLlmState.modelReady) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    localLlmState.modelReady -> "READY (${localLlmState.activeBackend})"
+                                    localLlmState.isLoading -> "LOADING..."
+                                    localLlmState.isDownloading -> "DOWNLOADING"
+                                    else -> "NEEDS MODEL"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (localLlmState.modelReady) EmeraldSuccess else AmberSecondary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = localLlmState.statusMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (localLlmState.modelReady) EmeraldSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (localLlmState.isDownloading) {
+                        val prog = (localLlmState.downloadProgressPercent / 100f).coerceIn(0f, 1f)
+                        if (localLlmState.totalMb > 0L) {
+                            LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        OutlinedButton(
+                            onClick = onCancelLocalDownload,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Cancel Download")
+                        }
+                    } else if (localLlmState.isLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    localLlmState.lastError?.let { err ->
+                        Text(
+                            text = err,
+                            color = CrimsonError,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+
+                    localModelCatalog.forEach { spec ->
+                        Button(
+                            onClick = { onDownloadLocalModel(spec) },
+                            enabled = !localLlmState.isDownloading && !localLlmState.isLoading,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("download_model_${spec.id}")
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Get ${spec.displayName} (${spec.parameterLabel}, ${spec.approxSizeLabel})")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickLocalModelFile,
+                            enabled = !localLlmState.isDownloading && !localLlmState.isLoading,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("import_litertlm_button")
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Import .litertlm")
+                        }
+                        if (localLlmState.modelReady || localLlmState.modelPath.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (localLlmState.modelReady) onUnloadLocalModel(false) else onReloadLocalModel()
+                                }
+                            ) {
+                                Text(if (localLlmState.modelReady) "Unload" else "Load")
+                            }
+                        }
+                    }
+                    if (localLlmState.modelPath.isNotBlank()) {
+                        TextButton(onClick = { onUnloadLocalModel(true) }) {
+                            Text("Delete Local Model File (${File(localLlmState.modelPath).name})", color = CrimsonError)
+                        }
+                    }
                 }
             }
         }
@@ -379,9 +519,12 @@ fun SettingsProvidersScreen(
         }
 
         items(providers, key = { it.id }) { provider ->
+            val isLocalEngine = provider.protocol == ProviderProtocol.LOCAL_LITERT
             val isBuiltInAuto = provider.protocol == ProviderProtocol.FIREBASE_AI
-            val hasKey = isBuiltInAuto || getApiKey(provider.id).isNotBlank()
+            val hasKey = (isLocalEngine && localLlmState.modelReady) || isBuiltInAuto || getApiKey(provider.id).isNotBlank()
             val keyBadgeText = when {
+                isLocalEngine && localLlmState.modelReady -> "On-Device Ready (${localLlmState.activeBackend})"
+                isLocalEngine -> "Download Model Above"
                 isBuiltInAuto && provider.enabled -> "Auto-Connected (Free)"
                 isBuiltInAuto -> "Auto Mode Paused"
                 hasKey -> "API Key Encrypted"
@@ -499,7 +642,13 @@ fun SettingsProvidersScreen(
             title = { Text(current.name) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (current.protocol == ProviderProtocol.FIREBASE_AI) {
+                    if (current.protocol == ProviderProtocol.LOCAL_LITERT) {
+                        Text(
+                            text = "Built-in LiteRT-LM 2B-3B on-device engine — downloads/imports weights above and runs offline inside ClawOS.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = CyanPrimary
+                        )
+                    } else if (current.protocol == ProviderProtocol.FIREBASE_AI) {
                         Text(
                             text = "Built-in Firebase AI Logic (App Check) — automatically connected without any API key.",
                             style = MaterialTheme.typography.bodyMedium,
@@ -521,7 +670,7 @@ fun SettingsProvidersScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    if (current.protocol != ProviderProtocol.FIREBASE_AI) {
+                    if (current.protocol != ProviderProtocol.FIREBASE_AI && current.protocol != ProviderProtocol.LOCAL_LITERT) {
                         OutlinedTextField(
                             value = apiKey,
                             onValueChange = { apiKey = it },
