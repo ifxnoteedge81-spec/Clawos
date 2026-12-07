@@ -61,6 +61,7 @@ import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.EmeraldSuccess
 import com.example.ui.theme.MonoFontFamily
+import java.io.File
 
 @Composable
 fun SettingsProvidersScreen(
@@ -78,6 +79,9 @@ fun SettingsProvidersScreen(
     onCheckOta: () -> Unit,
     onDownloadOta: (OtaStatus.UpdateAvailable) -> Unit,
     onInstallOta: (OtaStatus.ReadyToInstall) -> Unit,
+    onSaveOtaToDownloads: (File, String) -> Unit,
+    onDeactivateAdminAndUninstall: () -> Unit,
+    onTryInstallOtaApk: (File) -> Unit,
     onClearCrashes: () -> Unit
 ) {
     val context = LocalContext.current
@@ -190,8 +194,41 @@ fun SettingsProvidersScreen(
                             )
                         }
                         is OtaStatus.ReadyToInstall -> {
-                            Button(onClick = { onInstallOta(otaStatus) }) {
-                                Text("Install v${otaStatus.remoteVersion} In-Place")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { onInstallOta(otaStatus) }) {
+                                    Text("Install v${otaStatus.remoteVersion} In-Place")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onSaveOtaToDownloads(otaStatus.apkFile, otaStatus.remoteVersion)
+                                    }
+                                ) {
+                                    Text("Save APK")
+                                }
+                            }
+                        }
+                        is OtaStatus.SignatureMismatch -> {
+                            Text(
+                                text = otaStatus.reason,
+                                color = AmberSecondary,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Button(
+                                onClick = {
+                                    onSaveOtaToDownloads(otaStatus.apkFile, otaStatus.remoteVersion)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("1. Save v${otaStatus.remoteVersion} APK to Downloads")
+                            }
+                            OutlinedButton(
+                                onClick = onDeactivateAdminAndUninstall,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("2. Turn Off Admin & Uninstall Old App")
+                            }
+                            TextButton(onClick = { onTryInstallOtaApk(otaStatus.apkFile) }) {
+                                Text("Try Install Anyway")
                             }
                         }
                         is OtaStatus.Error -> Text(

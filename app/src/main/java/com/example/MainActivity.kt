@@ -265,6 +265,8 @@ private fun ClawOSRoot(
                         mobileGuardPrompt = mobileGuardPrompt,
                         hasAnyApiKey = container.vaultManager.hasAnyConfiguredApiKey(),
                         onSendCommand = { text, bypass -> vm.sendCommand(text, bypassMobileGuard = bypass) },
+                        onCancelCommand = vm::cancelCommand,
+                        onStartVoiceInput = { vm.startListening("bn-BD") },
                         onConfirmDisambiguation = vm::confirmDisambiguation,
                         onDismissDisambiguation = vm::dismissDisambiguation,
                         onDismissMobileGuard = vm::dismissMobileGuardPrompt,
@@ -334,6 +336,7 @@ private fun ClawOSRoot(
                         onEnableDeviceAdmin = {
                             specialSettingsLauncher.launch(container.deviceAdminController.buildEnableAdminIntent())
                         },
+                        onDisableDeviceAdmin = vm::disableDeviceAdmin,
                         onProvisionWorkProfile = {
                             runCatching {
                                 specialSettingsLauncher.launch(container.deviceAdminController.buildManagedProfileIntent())
@@ -389,6 +392,9 @@ private fun ClawOSRoot(
                         onCheckOta = vm::checkOtaUpdate,
                         onDownloadOta = vm::downloadOtaUpdate,
                         onInstallOta = vm::installOtaUpdate,
+                        onSaveOtaToDownloads = vm::saveOtaApkToDownloads,
+                        onDeactivateAdminAndUninstall = vm::deactivateAdminAndUninstallOldApp,
+                        onTryInstallOtaApk = vm::tryInstallOtaApk,
                         onClearCrashes = vm::clearCrashes
                     )
                 }

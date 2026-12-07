@@ -18,13 +18,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
@@ -46,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +91,8 @@ fun CommandHubScreen(
     mobileGuardPrompt: Pair<String, String>?,
     hasAnyApiKey: Boolean,
     onSendCommand: (String, Boolean) -> Unit,
+    onCancelCommand: () -> Unit,
+    onStartVoiceInput: () -> Unit,
     onConfirmDisambiguation: (ContactMatch, String?) -> Unit,
     onDismissDisambiguation: () -> Unit,
     onDismissMobileGuard: () -> Unit,
@@ -94,6 +100,17 @@ fun CommandHubScreen(
     onNavigateToSettings: () -> Unit
 ) {
     var inputText by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    val orderedTranscripts = remember(transcripts) { transcripts.asReversed() }
+
+    LaunchedEffect(orderedTranscripts.size) {
+        if (orderedTranscripts.isNotEmpty()) {
+            val headerItems = if (hasAnyApiKey) 3 else 4
+            val lastIdx = headerItems + orderedTranscripts.size - 1
+            listState.animateScrollToItem(lastIdx.coerceAtLeast(0))
+        }
+    }
+
     var selectedCandidate by remember(pendingDisambiguation) {
         mutableStateOf(pendingDisambiguation?.awaitingRelationConfirmation)
     }
@@ -117,6 +134,7 @@ fun CommandHubScreen(
             .padding(horizontal = 16.dp)
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(top = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -306,37 +324,6 @@ fun CommandHubScreen(
                 }
             }
 
-            if (statusBanner != null) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Shield,
-                                contentDescription = "Status notice",
-                                tint = CyanPrimary
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = statusBanner,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = onClearBanner) {
-                                Text("OK")
-                            }
-                        }
-                    }
-                }
-            }
-
             item {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -385,7 +372,7 @@ fun CommandHubScreen(
                     }
                 }
             } else {
-                items(transcripts, key = { it.id }) { turn ->
+                items(orderedTranscripts, key = { it.id }) { turn ->
                     val isUser = turn.role == "user"
                     Card(
                         colors = CardDefaults.cardColors(
@@ -428,6 +415,37 @@ fun CommandHubScreen(
             }
         }
 
+        if (statusBanner != null) {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = "Status notice",
+                        tint = CyanPrimary
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = statusBanner,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onClearBanner) {
+                        Text("OK")
+                    }
+                }
+            }
+        }
+
         Surface(
             tonalElevation = 4.dp,
             shape = MaterialTheme.shapes.medium,
@@ -441,25 +459,50 @@ fun CommandHubScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 OutlinedTextField(
                     value = inputText,
                     onValueChange = { inputText = it },
-                    placeholder = { Text("Command ClawOS (EN / Banglish)...") },
+                    placeholder = { Text("Command ClawOS (EN / বাংলা / Banglish)...") },
                     singleLine = false,
                     maxLines = 3,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("command_input")
                 )
-                if (isExecuting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .padding(10.dp),
-                        strokeWidth = 2.5.dp
+                IconButton(
+                    onClick = onStartVoiceInput,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("voice_input_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = "Voice command",
+                        tint = EmeraldSuccess
                     )
+                }
+                if (isExecuting) {
+                    Box(contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(36.dp),
+                            strokeWidth = 2.5.dp
+                        )
+                        IconButton(
+                            onClick = onCancelCommand,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("cancel_command_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Cancel running command",
+                                tint = CrimsonError,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 } else {
                     IconButton(
                         onClick = {

@@ -43,12 +43,15 @@ import com.example.service.HeartbeatStatus
 import com.example.skills.SkillPlaybook
 import com.example.vision.CameraVisionState
 import com.example.voice.VoiceEngineState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class PermissionChecklistItem(
     val id: String,
@@ -95,6 +98,8 @@ class MainViewModel(
 
     val activities: StateFlow<List<ActivityLogEntity>> = container.memoryManager.recentActivities
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private var activeCommandJob: Job? = null
 
     private val _isExecuting = MutableStateFlow(false)
     val isExecuting: StateFlow<Boolean> = _isExecuting.asStateFlow()
@@ -245,7 +250,7 @@ class MainViewModel(
 
     fun sendCommand(text: String, requireVision: Boolean = false, bypassMobileGuard: Boolean = false) {
         if (text.isBlank() || _isExecuting.value) return
-        viewModelScope.launch {
+        activeCommandJob = viewModelScope.launch {
             _isExecuting.value = true
             _statusBanner.value = null
             _networkStatus.value = container.aiRouterManager.getNetworkStatus()
@@ -270,10 +275,24 @@ class MainViewModel(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.localizedMessage ?: "Command execution failed."
+                _statusBanner.value = msg
+                runCatching { container.memoryManager.recordTurn("assistant", msg, "System Error", 0) }
             } finally {
                 _isExecuting.value = false
+                activeCommandJob = null
             }
         }
+    }
+
+    fun cancelCommand() {
+        activeCommandJob?.cancel()
+        activeCommandJob = null
+        _isExecuting.value = false
+        _statusBanner.value = "Command cancelled."
     }
 
     fun confirmDisambiguation(candidate: ContactMatch, permanentRelationLabel: String?) {
@@ -396,8 +415,45 @@ class MainViewModel(
     }
 
     fun installOtaUpdate(ready: OtaStatus.ReadyToInstall) {
-        container.updateManager.launchInPlaceInstaller(ready.apkFile)
+        tryInstallOtaApk(ready.apkFile)
+    }
+
+    fun tryInstallOtaApk(apkFile: File) {
+        container.updateManager.launchInPlaceInstaller(apkFile)
             .onFailure { _statusBanner.value = it.message }
+    }
+
+    fun saveOtaApkToDownloads(apkFile: File, remoteVersion: String) {
+        viewModelScope.launch {
+            container.updateManager.saveApkToPublicDownloads(apkFile, remoteVersion)
+                .onSuccess { savedPath ->
+                    _statusBanner.value = "Saved APK to $savedPath. You can now uninstall old ClawOS (if needed) and tap the APK in Files/Downloads to install."
+                }
+                .onFailure { err ->
+                    _statusBanner.value = "Could not save to Downloads: ${err.message}"
+                }
+        }
+    }
+
+    fun deactivateAdminAndUninstallOldApp() {
+        container.deviceAdminController.deactivateAdmin()
+        refreshAntiTheftState()
+        val launched = runCatching {
+            context.startActivity(container.updateManager.buildUninstallSelfIntent())
+        }.isSuccess
+        if (!launched) {
+            runCatching { context.startActivity(container.updateManager.buildAppDetailsIntent()) }
+        }
+    }
+
+    fun disableDeviceAdmin() {
+        val removed = container.deviceAdminController.deactivateAdmin()
+        refreshAntiTheftState()
+        _statusBanner.value = if (removed) {
+            "Device Admin deactivated. ClawOS can now be uninstalled cleanly if needed."
+        } else {
+            "Device Admin is already inactive."
+        }
     }
 
     fun exportBackup(uri: Uri, passphrase: String) {
@@ -451,18 +507,30 @@ class MainViewModel(
                 AgentAccessibilityService.instance?.enablePocketTouchLock(idleOledDim = false)
             }
             else -> {
-                viewModelScope.launch {
-                    val res = container.aiRouterManager.processOwnerCommand(spoken)
-                    when (res) {
-                        is AgentExecutionResult.Success -> container.voiceEngine.speak(res.replyText.take(220))
-                        is AgentExecutionResult.NeedsDisambiguation -> {
-                            _pendingDisambiguation.value = res.disambiguation
-                            container.voiceEngine.speak(res.promptMessage)
+                activeCommandJob = viewModelScope.launch {
+                    _isExecuting.value = true
+                    try {
+                        val res = container.aiRouterManager.processOwnerCommand(spoken)
+                        when (res) {
+                            is AgentExecutionResult.Success -> container.voiceEngine.speak(res.replyText.take(220))
+                            is AgentExecutionResult.NeedsDisambiguation -> {
+                                _pendingDisambiguation.value = res.disambiguation
+                                container.voiceEngine.speak(res.promptMessage)
+                            }
+                            is AgentExecutionResult.BlockedByGuard -> {
+                                _statusBanner.value = res.reason
+                                container.voiceEngine.speak(res.reason.take(180))
+                            }
                         }
-                        is AgentExecutionResult.BlockedByGuard -> {
-                            _statusBanner.value = res.reason
-                            container.voiceEngine.speak(res.reason.take(180))
-                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val msg = e.localizedMessage ?: "Voice command error."
+                        _statusBanner.value = msg
+                        runCatching { container.memoryManager.recordTurn("assistant", msg, "Voice Error", 0) }
+                    } finally {
+                        _isExecuting.value = false
+                        activeCommandJob = null
                     }
                 }
             }

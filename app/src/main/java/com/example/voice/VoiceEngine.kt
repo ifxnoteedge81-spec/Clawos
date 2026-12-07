@@ -285,12 +285,12 @@ class VoiceEngine(
                     }
                     val rms = sqrt(sumSq / read).toFloat()
                     noiseFloor = (0.96f * noiseFloor + 0.04f * minOf(rms, noiseFloor * 1.8f + 0.008f))
-                        .coerceIn(0.004f, 0.05f)
-                    val threshold = maxOf(0.026f, noiseFloor * 3.1f)
+                        .coerceIn(0.004f, 0.06f)
+                    val threshold = maxOf(0.040f, noiseFloor * 3.6f)
 
                     if (rms >= threshold) {
                         speechFrames++
-                        if (speechFrames >= 3) {
+                        if (speechFrames >= 4) {
                             triggeredWakeSpeech = true
                             break
                         }
@@ -528,6 +528,7 @@ class VoiceEngine(
             _state.value = _state.value.copy(lastStatus = "Google Speech Recognition service unavailable on device.")
             return
         }
+        if (fromWakeMonitor && _state.value.isListeningSpeech) return
 
         val hadWakeActive = wakeMonitorJob?.isActive == true
         stopWakeWordMonitor()
@@ -573,7 +574,8 @@ class VoiceEngine(
                             }
                         )
                         abandonAudioFocus()
-                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 900L)
+                        val cooldownMs = if (fromWakeMonitor && !skipWakeWordCheck) 3_000L else 1_200L
+                        mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, cooldownMs)
                     }
 
                     override fun onResults(results: Bundle?) {
@@ -598,7 +600,7 @@ class VoiceEngine(
                                 _state.value = _state.value.copy(
                                     lastStatus = "Ignored background speech (no wake word)."
                                 )
-                                mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 500L)
+                                mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 2_500L)
                                 return
                             }
                             val cleanedCommand = stripWakeWords(memoryManager.normalizeBanglish(matchedWake))
@@ -610,7 +612,7 @@ class VoiceEngine(
                         } else if (normalized.isNotBlank()) {
                             onRecognizedCommandCallback?.invoke(normalized)
                         } else {
-                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 600L)
+                            mainHandler.postDelayed({ ensureWakeMonitorIfReady() }, 1_200L)
                         }
                     }
 

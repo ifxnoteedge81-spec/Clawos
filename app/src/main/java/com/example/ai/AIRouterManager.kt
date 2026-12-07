@@ -93,8 +93,8 @@ class AIRouterManager(
 
     companion object {
         private const val TAG = "AIRouterManager"
-        private const val PRIMARY_TIMEOUT_MS = 25_000L
-        private const val FALLBACK_TIMEOUT_MS = 35_000L
+        private const val PRIMARY_TIMEOUT_MS = 12_000L
+        private const val FALLBACK_TIMEOUT_MS = 18_000L
         private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
@@ -219,13 +219,23 @@ class AIRouterManager(
             )
         }
 
+        // Record the owner's prompt immediately so commands never vanish silently on guard/network failure.
+        memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
+
         // 1. Deterministic Local / Hardware / Google Intent / Contact Disambiguation check
         val localOutcome = tryHandleDeterministicCommand(normalized)
         if (localOutcome != null) {
-            if (localOutcome is AgentExecutionResult.Success) {
-                memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
-                memoryManager.recordTurn("assistant", localOutcome.replyText, localOutcome.providerLabel, 0)
-                memoryManager.logActivity("Gateway", "LocalCommand", localOutcome.replyText)
+            when (localOutcome) {
+                is AgentExecutionResult.Success -> {
+                    memoryManager.recordTurn("assistant", localOutcome.replyText, localOutcome.providerLabel, 0)
+                    memoryManager.logActivity("Gateway", "LocalCommand", localOutcome.replyText)
+                }
+                is AgentExecutionResult.NeedsDisambiguation -> {
+                    memoryManager.recordTurn("assistant", localOutcome.promptMessage, "Contacts Resolver", 0)
+                }
+                is AgentExecutionResult.BlockedByGuard -> {
+                    memoryManager.recordTurn("assistant", localOutcome.reason, "System Guard", 0)
+                }
             }
             return@enqueue localOutcome
         }
@@ -236,7 +246,6 @@ class AIRouterManager(
         // 2. Offline Basic Mode
         if (profile.offlineModeForced || !net.isOnline) {
             val offlineReply = buildOfflineFallbackReply(normalized)
-            memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
             memoryManager.recordTurn("assistant", offlineReply, "Offline Basic Mode", 0)
             _lastActiveRoute.value = "Offline Basic Mode"
             return@enqueue AgentExecutionResult.Success(
@@ -250,8 +259,10 @@ class AIRouterManager(
 
         // 3. Daily Token Budget Guard
         if (!vaultManager.isWithinDailyTokenBudget()) {
+            val reason = "Daily API token budget (${profile.dailyTokenBudget}) reached. Increase budget in Settings or switch to Offline Basic Mode."
+            memoryManager.recordTurn("assistant", reason, "Budget Guard", 0)
             return@enqueue AgentExecutionResult.BlockedByGuard(
-                reason = "Daily API token budget (${profile.dailyTokenBudget}) reached. Increase budget in Settings or switch to Offline Basic Mode.",
+                reason = reason,
                 canOverrideOnce = false
             )
         }
@@ -259,8 +270,10 @@ class AIRouterManager(
         // 4. Mobile Data Guard for heavy/vision calls
         if (profile.mobileDataGuardEnabled && net.isCellular && !net.isWifi && !bypassMobileDataGuardOnce) {
             if (requireVision || normalized.length > 500) {
+                val reason = "Mobile Data Guard paused this heavy/Vision AI request because Wi-Fi is disconnected."
+                memoryManager.recordTurn("assistant", reason, "Mobile Data Guard", 0)
                 return@enqueue AgentExecutionResult.BlockedByGuard(
-                    reason = "Mobile Data Guard paused this heavy/Vision AI request because Wi-Fi is disconnected.",
+                    reason = reason,
                     canOverrideOnce = true
                 )
             }
@@ -279,8 +292,10 @@ class AIRouterManager(
         // 6. Auto Free-to-Paid Smart Routing
         val orderedProviders = buildOrderedCandidateList(requireVision = requireVision && !health.pauseHeavyMediaTasks)
         if (orderedProviders.isEmpty()) {
+            val reason = "No AI provider enabled or configured. Open Settings -> AI Providers to enable Gemini Auto or add a Gemini/Groq/OpenRouter key."
+            memoryManager.recordTurn("assistant", reason, "AI Router", 0)
             return@enqueue AgentExecutionResult.BlockedByGuard(
-                reason = "No AI provider has an API key configured yet. Open Settings -> AI Providers to add a Free Gemini/Groq/OpenRouter key.",
+                reason = reason,
                 canOverrideOnce = false
             )
         }
@@ -307,7 +322,6 @@ class AIRouterManager(
                     val reply = heavyNotice + replyText
                     val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(reply)
                     vaultManager.recordTokensUsed(estTokens)
-                    memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
                     memoryManager.recordTurn("assistant", reply, provider.name, estTokens)
                     memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
                     _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
@@ -326,14 +340,8 @@ class AIRouterManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    val errMsg = e.localizedMessage ?: "Firebase AI error"
-                    Log.e(TAG, "Firebase AI failed for ${provider.modelName}", e)
-                    if (!isTransientAiFailure(e)) {
-                        return@enqueue AgentExecutionResult.BlockedByGuard(
-                            reason = "Firebase AI Logic error (${provider.modelName}): $errMsg",
-                            canOverrideOnce = false
-                        )
-                    }
+                    val errMsg = e.localizedMessage ?: e.javaClass.simpleName
+                    Log.e(TAG, "Firebase AI failed for ${provider.modelName}; continuing failover", e)
                     failureTrace.add("${provider.name} (${provider.tier}): $errMsg")
                     memoryManager.logActivity("AIRouter", "Failover", "${provider.name} failed -> $errMsg")
                     continue
@@ -357,7 +365,6 @@ class AIRouterManager(
                 val reply = heavyNotice + attempt.getOrThrow()
                 val estTokens = estimateTokens(systemContext) + estimateTokens(normalized) + estimateTokens(reply)
                 vaultManager.recordTokensUsed(estTokens)
-                memoryManager.recordTurn("user", rawInput, "Owner", estimateTokens(rawInput))
                 memoryManager.recordTurn("assistant", reply, provider.name, estTokens)
                 memoryManager.logActivity("AIRouter", provider.tier.name, "Served via ${provider.name} (${provider.modelName})")
                 _lastActiveRoute.value = "${provider.name} [${provider.tier.name}]"
@@ -374,8 +381,10 @@ class AIRouterManager(
             }
         }
 
+        val failReason = "All active AI providers failed:\n" + failureTrace.joinToString("\n")
+        memoryManager.recordTurn("assistant", failReason, "AI Router Error", 0)
         return@enqueue AgentExecutionResult.BlockedByGuard(
-            reason = "All active FREE and PAID providers failed:\n" + failureTrace.joinToString("\n"),
+            reason = failReason,
             canOverrideOnce = false
         )
     }
@@ -427,10 +436,13 @@ class AIRouterManager(
     }
 
     private fun tryHandleDeterministicCommand(normalized: String): AgentExecutionResult? {
-        val lower = normalized.lowercase()
+        val lower = normalized.lowercase().trim()
 
-        // Flashlight ON / OFF
-        if (lower.contains("flashlight on") || lower.contains("torch on") || lower == "torch") {
+        // Flashlight ON / OFF (EN + Banglish + Bengali)
+        if (lower.contains("flashlight on") || lower.contains("torch on") || lower == "torch" ||
+            normalized.contains("টর্চ অন") || normalized.contains("টর্চ জ্বালাও") ||
+            normalized.contains("ফ্ল্যাশলাইট অন") || normalized.contains("লাইট অন")
+        ) {
             val ok = setTorch(true)
             return AgentExecutionResult.Success(
                 replyText = if (ok) "Flashlight turned ON." else "Flashlight unavailable on this camera unit.",
@@ -440,7 +452,10 @@ class AIRouterManager(
                 usedOfflineEngine = true
             )
         }
-        if (lower.contains("flashlight off") || lower.contains("torch off")) {
+        if (lower.contains("flashlight off") || lower.contains("torch off") ||
+            normalized.contains("টর্চ অফ") || normalized.contains("টর্চ বন্ধ") ||
+            normalized.contains("ফ্ল্যাশলাইট অফ") || normalized.contains("লাইট বন্ধ")
+        ) {
             val ok = setTorch(false)
             return AgentExecutionResult.Success(
                 replyText = if (ok) "Flashlight turned OFF." else "Flashlight unavailable on this camera unit.",
@@ -468,8 +483,10 @@ class AIRouterManager(
             )
         }
 
-        // Battery & Sensor Status Readout
-        if (lower.contains("battery status") || lower.contains("sensor status") || lower.contains("device health")) {
+        // Battery & Sensor Status Readout (EN + Bengali)
+        if (lower.contains("battery status") || lower.contains("sensor status") || lower.contains("device health") ||
+            normalized.contains("ব্যাটারি") || normalized.contains("হেলথ") || normalized.contains("চার্জ কত")
+        ) {
             val h = sensorHealthManager.health.value
             val text = buildString {
                 appendLine("Device Health Telemetry:")
@@ -488,7 +505,7 @@ class AIRouterManager(
         }
 
         // Alarm Intent
-        val alarmMatch = Regex("""set alarm(?: for)? (\d{1,2}):(\d{2})""").find(lower)
+        val alarmMatch = Regex("""(?:set alarm(?: for)?|অ্যালার্ম দাও|অ্যালার্ম সেট করো)\s*(\d{1,2}):(\d{2})""").find(lower)
         if (alarmMatch != null) {
             val hour = alarmMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 7
             val min = alarmMatch.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
@@ -565,8 +582,14 @@ class AIRouterManager(
         }
 
         // Smart Call + Contact Disambiguation + Permanent Relation Learning
-        if (lower.startsWith("call ")) {
-            val target = normalized.substringAfter(" ").trim()
+        val callTarget = when {
+            lower.startsWith("call ") -> normalized.substringAfter(" ").trim()
+            normalized.startsWith("কল ") -> normalized.removePrefix("কল ").trim()
+            normalized.startsWith("ফোন করো ") -> normalized.removePrefix("ফোন করো ").trim()
+            else -> ""
+        }
+        if (callTarget.isNotEmpty()) {
+            val target = callTarget
             if (target.isNotEmpty()) {
                 val learned = memoryManager.lookupLearnedRelation(target)
                 if (learned != null) {
@@ -934,10 +957,7 @@ class AIRouterManager(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.e(TAG, "Firebase AI Vision failed", e)
-                        if (!isTransientAiFailure(e)) {
-                            throw e
-                        }
+                        Log.e(TAG, "Firebase AI Vision failed; continuing failover", e)
                         lastErr = e
                         continue
                     }

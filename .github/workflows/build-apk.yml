@@ -51,35 +51,30 @@ jobs:
           echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Decode permanent signing keystore (if configured)
-        id: keystore
+      - name: Prepare Release Keystore (permanent if secrets set, else ephemeral release key for App Check)
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
+          KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
           if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
-            echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
-            echo "has_release_key=true" >> "$GITHUB_OUTPUT"
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
           else
-            echo "has_release_key=false" >> "$GITHUB_OUTPUT"
-            keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -storepass clawos_ci_temp -alias upload -keypass clawos_ci_temp -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ClawOS CI,O=ClawOS,C=US"
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=clawos_ci_temp" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=clawos_ci_temp" >> "$GITHUB_ENV"
           fi
 
-      - name: Build APK (Signed Release if secrets set, else Debug)
-        env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+      - name: Build Signed Release APK
         run: |
           VERSION_FLAGS="-PciVersionCode=${{ github.run_number }} -PciVersionName=${{ steps.version.outputs.version_name }}"
-          if [ "${{ steps.keystore.outputs.has_release_key }}" = "true" ]; then
-            gradle :app:assembleRelease $VERSION_FLAGS --no-daemon --stacktrace
-            cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/clawos-latest.apk
-          else
-            gradle :app:assembleDebug $VERSION_FLAGS --no-daemon --stacktrace
-            cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/clawos-latest.apk
-          fi
+          gradle :app:assembleRelease $VERSION_FLAGS --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/clawos-latest.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -88,9 +83,11 @@ jobs:
           path: app/build/outputs/apk/clawos-latest.apk
           if-no-files-found: error
 
-      - name: Publish GitHub Release for OTA In-Place Updates
+      - name: Publish GitHub Release for OTA Updates
         if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ steps.version.outputs.tag_name }}
           name: ClawOS ${{ steps.version.outputs.tag_name }}

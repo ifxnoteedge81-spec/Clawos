@@ -82,6 +82,7 @@ fun GuardCallsScreen(
     onStopHeartbeat: () -> Unit,
     onRunBriefingNow: () -> Unit,
     onEnableDeviceAdmin: () -> Unit,
+    onDisableDeviceAdmin: () -> Unit,
     onProvisionWorkProfile: () -> Unit,
     onToggleAntiTheftArmed: (Boolean) -> Unit,
     onToggleQuickSettingsGuard: (Boolean) -> Unit,
@@ -476,16 +477,28 @@ fun GuardCallsScreen(
                     )
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = onEnableDeviceAdmin,
-                            enabled = !antiTheftState.isDeviceAdminActive,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("enable_device_admin_button")
-                        ) {
-                            Icon(Icons.Default.Shield, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (antiTheftState.isDeviceAdminActive) "Admin Active" else "Activate Admin")
+                        if (antiTheftState.isDeviceAdminActive) {
+                            OutlinedButton(
+                                onClick = onDisableDeviceAdmin,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("disable_device_admin_button")
+                            ) {
+                                Icon(Icons.Default.Shield, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Deactivate Admin")
+                            }
+                        } else {
+                            Button(
+                                onClick = onEnableDeviceAdmin,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("enable_device_admin_button")
+                            ) {
+                                Icon(Icons.Default.Shield, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Activate Admin")
+                            }
                         }
                         OutlinedButton(
                             onClick = onProvisionWorkProfile,

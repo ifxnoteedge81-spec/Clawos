@@ -54,4 +54,12 @@ class DeviceAdminController(private val context: Context) {
         dpm.wipeData(0)
         return true
     }
+
+    fun deactivateAdmin(): Boolean {
+        if (!isAdminActive()) return false
+        return runCatching {
+            dpm.removeActiveAdmin(adminComponent)
+            true
+        }.getOrDefault(false)
+    }
 }
