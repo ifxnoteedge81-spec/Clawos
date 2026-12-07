@@ -1,3 +1,9 @@
+# Target GitHub Repository: ifxnoteedge81-spec/Clawos
+# Optional GitHub Secrets for permanent in-place OTA APK updates (keystore alias MUST be "upload"):
+#   SIGNING_KEYSTORE_BASE64  (base64-encoded my-upload-key.jks)
+#   SIGNING_STORE_PASSWORD   (keystore password)
+#   SIGNING_KEY_PASSWORD     (key password for alias "upload")
+
 name: Build ClawOS APK
 
 on:
@@ -32,6 +38,19 @@ jobs:
       - name: Install Android SDK 36 packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0"'
 
+      - name: Resolve release version tag
+        id: version
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+            VERSION_NAME="${TAG_NAME#v}"
+          else
+            VERSION_NAME="1.0.${{ github.run_number }}"
+            TAG_NAME="v${VERSION_NAME}"
+          fi
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
       - name: Decode permanent signing keystore (if configured)
         id: keystore
         env:
@@ -53,11 +72,12 @@ jobs:
           STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
+          VERSION_FLAGS="-PciVersionCode=${{ github.run_number }} -PciVersionName=${{ steps.version.outputs.version_name }}"
           if [ "${{ steps.keystore.outputs.has_release_key }}" = "true" ]; then
-            gradle :app:assembleRelease --no-daemon --stacktrace
+            gradle :app:assembleRelease $VERSION_FLAGS --no-daemon --stacktrace
             cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/clawos-latest.apk
           else
-            gradle :app:assembleDebug --no-daemon --stacktrace
+            gradle :app:assembleDebug $VERSION_FLAGS --no-daemon --stacktrace
             cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/clawos-latest.apk
           fi
 
@@ -69,10 +89,10 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release for OTA In-Place Updates
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v1.0.{0}', github.run_number) }}
-          name: ClawOS ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: ClawOS ${{ steps.version.outputs.tag_name }}
           files: app/build/outputs/apk/clawos-latest.apk
           generate_release_notes: true

@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -39,6 +40,11 @@ class UpdateManager(
     private val context: Context,
     private val vaultManager: VaultManager
 ) {
+
+    companion object {
+        const val DEFAULT_GITHUB_REPO = "ifxnoteedge81-spec/Clawos"
+        const val PREFERRED_APK_ASSET = "clawos-latest.apk"
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -67,64 +73,124 @@ class UpdateManager(
         }
     }
 
-    suspend fun checkForUpdate(): OtaStatus = withContext(Dispatchers.IO) {
-        val repo = vaultManager.profile.value.githubRepo.trim()
-        if (repo.isBlank() || repo == "OWNER/REPO" || !repo.contains("/")) {
-            val err = OtaStatus.Error("Set a valid GitHub repository (owner/repo) in Settings first.")
-            _status.value = err
-            return@withContext err
+    private fun resolveTargetRepo(): String {
+        val configured = vaultManager.profile.value.githubRepo
+            .trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .removeSuffix(".git")
+            .trim('/')
+        return if (configured.isBlank() || configured == "OWNER/REPO" || !configured.contains("/")) {
+            DEFAULT_GITHUB_REPO
+        } else {
+            configured
         }
+    }
 
+    suspend fun checkForUpdate(): OtaStatus = withContext(Dispatchers.IO) {
+        val repo = resolveTargetRepo()
         _status.value = OtaStatus.Checking
-        val apiUrl = "https://api.github.com/repos/$repo/releases/latest"
-        val reqBuilder = Request.Builder()
-            .url(apiUrl)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "ClawOS-OTA/${BuildConfig.VERSION_NAME}")
 
         val token = vaultManager.getGithubToken()
-        if (token.isNotBlank()) {
-            reqBuilder.header("Authorization", "Bearer $token")
-        }
-
         val result = runCatching {
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    error("GitHub Releases API returned HTTP ${resp.code}")
-                }
-                val body = resp.body?.string().orEmpty()
-                val json = JSONObject(body)
-                val tag = json.optString("tag_name").removePrefix("v").trim()
-                val notes = json.optString("body", "New release available.").take(400)
-                val assets = json.optJSONArray("assets")
-                var apkUrl = ""
-                var apkSize = 0L
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val asset = assets.getJSONObject(i)
-                        val name = asset.optString("name")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = asset.optString("browser_download_url")
-                            apkSize = asset.optLong("size", 0L)
+            val releaseJson = fetchLatestReleaseJson(repo, token)
+            val tag = releaseJson.optString("tag_name").removePrefix("v").trim()
+            val notes = releaseJson.optString("body", "New release available.").take(400)
+            val assets = releaseJson.optJSONArray("assets")
+
+            var preferredUrl = ""
+            var preferredSize = 0L
+            var fallbackUrl = ""
+            var fallbackSize = 0L
+
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    val name = asset.optString("name")
+                    if (name.endsWith(".apk", ignoreCase = true)) {
+                        val downloadUrl = if (token.isNotBlank()) {
+                            asset.optString("url").ifBlank { asset.optString("browser_download_url") }
+                        } else {
+                            asset.optString("browser_download_url")
+                        }
+                        val size = asset.optLong("size", 0L)
+                        if (name.equals(PREFERRED_APK_ASSET, ignoreCase = true)) {
+                            preferredUrl = downloadUrl
+                            preferredSize = size
                             break
+                        } else if (fallbackUrl.isBlank()) {
+                            fallbackUrl = downloadUrl
+                            fallbackSize = size
                         }
                     }
                 }
-                if (apkUrl.isBlank()) {
-                    error("Latest release ($tag) has no .apk asset attached.")
-                }
-                if (isRemoteNewer(tag, BuildConfig.VERSION_NAME)) {
-                    OtaStatus.UpdateAvailable(tag, notes, apkUrl, apkSize)
-                } else {
-                    OtaStatus.UpToDate(BuildConfig.VERSION_NAME)
-                }
+            }
+
+            val finalUrl = preferredUrl.ifBlank { fallbackUrl }
+            val finalSize = if (preferredUrl.isNotBlank()) preferredSize else fallbackSize
+            if (finalUrl.isBlank()) {
+                error("Latest release ($tag) in $repo has no .apk asset attached.")
+            }
+
+            if (isRemoteNewer(tag, BuildConfig.VERSION_NAME)) {
+                OtaStatus.UpdateAvailable(tag, notes, finalUrl, finalSize)
+            } else {
+                OtaStatus.UpToDate(BuildConfig.VERSION_NAME)
             }
         }.getOrElse { ex ->
-            OtaStatus.Error(ex.message ?: "Failed to check GitHub Releases.")
+            OtaStatus.Error(ex.message ?: "Failed to check GitHub Releases for $repo.")
         }
 
         _status.value = result
         result
+    }
+
+    private fun fetchLatestReleaseJson(repo: String, token: String): JSONObject {
+        val latestReq = buildGithubApiRequest(
+            url = "https://api.github.com/repos/$repo/releases/latest",
+            token = token
+        )
+        client.newCall(latestReq).execute().use { resp ->
+            if (resp.isSuccessful) {
+                return JSONObject(resp.body?.string().orEmpty())
+            }
+            if (resp.code != 404) {
+                error("GitHub Releases API returned HTTP ${resp.code} for $repo.")
+            }
+        }
+
+        // Fallback: check releases list in case latest release is a pre-release or none published yet
+        val listReq = buildGithubApiRequest(
+            url = "https://api.github.com/repos/$repo/releases?per_page=1",
+            token = token
+        )
+        client.newCall(listReq).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                if (resp.code == 404) {
+                    error("No releases found for $repo (if private, add a GitHub PAT in Settings).")
+                }
+                error("GitHub Releases API returned HTTP ${resp.code} for $repo.")
+            }
+            val arr = JSONArray(resp.body?.string().orEmpty())
+            if (arr.length() == 0) {
+                error("No GitHub Releases published in $repo yet. Run the 'Build ClawOS APK' workflow first.")
+            }
+            return arr.getJSONObject(0)
+        }
+    }
+
+    private fun buildGithubApiRequest(url: String, token: String): Request {
+        return Request.Builder()
+            .url(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", "ClawOS-OTA/${BuildConfig.VERSION_NAME}")
+            .apply {
+                if (token.isNotBlank()) {
+                    header("Authorization", "Bearer $token")
+                }
+            }
+            .build()
     }
 
     suspend fun downloadUpdate(update: OtaStatus.UpdateAvailable): OtaStatus =
@@ -139,6 +205,9 @@ class UpdateManager(
             val token = vaultManager.getGithubToken()
             if (token.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer $token")
+                if (update.apkDownloadUrl.contains("api.github.com/")) {
+                    reqBuilder.header("Accept", "application/octet-stream")
+                }
             }
 
             val result = runCatching {

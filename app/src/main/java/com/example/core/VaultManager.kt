@@ -58,7 +58,7 @@ data class OwnerVaultProfile(
     val shippingAddress: String = "",
     val phoneNumber: String = "",
     val fiverrBio: String = "",
-    val githubRepo: String = "OWNER/REPO",
+    val githubRepo: String = "ifxnoteedge81-spec/Clawos",
     val dailyTokenBudget: Int = 150_000,
     val mobileDataGuardEnabled: Boolean = true,
     val offlineModeForced: Boolean = false,
@@ -317,7 +317,9 @@ class VaultManager(private val context: Context) {
                 shippingAddress = obj.optString("shippingAddress", ""),
                 phoneNumber = obj.optString("phoneNumber", ""),
                 fiverrBio = obj.optString("fiverrBio", ""),
-                githubRepo = obj.optString("githubRepo", "OWNER/REPO"),
+                githubRepo = obj.optString("githubRepo", "ifxnoteedge81-spec/Clawos")
+                    .takeIf { it.isNotBlank() && it != "OWNER/REPO" }
+                    ?: "ifxnoteedge81-spec/Clawos",
                 dailyTokenBudget = obj.optInt("dailyTokenBudget", 150_000),
                 mobileDataGuardEnabled = obj.optBoolean("mobileDataGuardEnabled", true),
                 offlineModeForced = obj.optBoolean("offlineModeForced", false),
