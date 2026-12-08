@@ -75,6 +75,8 @@ class VaultManager(private val context: Context) {
         private const val KEY_API_PREFIX = "api_key_"
         private const val KEY_PROFILE_JSON = "owner_profile_json"
         private const val KEY_GITHUB_TOKEN = "github_private_token"
+        private const val KEY_HF_TOKEN = "huggingface_read_token"
+        private const val KEY_AUTO_CHECK_OTA = "auto_check_ota_on_launch"
         private const val KEY_TOKENS_USED_TODAY = "tokens_used_today"
         private const val KEY_TOKENS_DATE = "tokens_usage_date"
         private const val KEY_RESTRICTED_GUIDE_ACK = "restricted_settings_ack"
@@ -147,7 +149,7 @@ class VaultManager(private val context: Context) {
             id = "gemini_free",
             name = "Google Gemini (Custom Key)",
             baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-            modelName = "gemini-3.5-flash-lite",
+            modelName = "gemini-2.5-flash",
             tier = ProviderTier.FREE,
             protocol = ProviderProtocol.GEMINI,
             enabled = true,
@@ -270,14 +272,25 @@ class VaultManager(private val context: Context) {
                 )
             }
         }.getOrElse { defaultProviders() }.toMutableList()
+        var migrated = false
         if (parsed.none { it.protocol == ProviderProtocol.LOCAL_LITERT }) {
             val localDefault = defaultProviders().first { it.protocol == ProviderProtocol.LOCAL_LITERT }
             parsed.add(0, localDefault)
-            saveProvidersList(parsed)
+            migrated = true
         }
         if (parsed.none { it.protocol == ProviderProtocol.FIREBASE_AI }) {
             val builtIn = defaultProviders().first { it.protocol == ProviderProtocol.FIREBASE_AI }
             parsed.add(0, builtIn)
+            migrated = true
+        }
+        for (i in parsed.indices) {
+            val item = parsed[i]
+            if (item.id == "gemini_free" && item.modelName == "gemini-3.5-flash-lite") {
+                parsed[i] = item.copy(modelName = "gemini-2.5-flash")
+                migrated = true
+            }
+        }
+        if (migrated) {
             saveProvidersList(parsed)
         }
         _providers.value = parsed.sortedWith(compareBy<AIProviderConfig> { it.tier.ordinal }.thenBy { it.priority })
@@ -399,6 +412,18 @@ class VaultManager(private val context: Context) {
 
     fun setGithubToken(token: String) {
         prefs.edit().putString(KEY_GITHUB_TOKEN, token.trim()).apply()
+    }
+
+    fun getHuggingFaceToken(): String = prefs.getString(KEY_HF_TOKEN, "").orEmpty().trim()
+
+    fun setHuggingFaceToken(token: String) {
+        prefs.edit().putString(KEY_HF_TOKEN, token.trim()).apply()
+    }
+
+    fun isAutoCheckOtaEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_CHECK_OTA, true)
+
+    fun setAutoCheckOtaEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_OTA, enabled).apply()
     }
 
     fun isRestrictedSettingsAcknowledged(): Boolean =

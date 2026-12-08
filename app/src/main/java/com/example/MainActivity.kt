@@ -229,6 +229,8 @@ private fun ClawOSRoot(
     val identityBusy by vm.identityBusy.collectAsStateWithLifecycle()
     val identityStatus by vm.identityStatus.collectAsStateWithLifecycle()
     val otaStatus by vm.otaStatus.collectAsStateWithLifecycle()
+    val otaPermissions by vm.otaPermissions.collectAsStateWithLifecycle()
+    val autoCheckOta by vm.autoCheckOta.collectAsStateWithLifecycle()
     val crashes by vm.crashes.collectAsStateWithLifecycle()
     val voiceState by vm.voiceState.collectAsStateWithLifecycle()
     val accessibilityStatus by vm.accessibilityStatus.collectAsStateWithLifecycle()
@@ -504,7 +506,10 @@ private fun ClawOSRoot(
                         providers = providers,
                         profile = profile,
                         githubTokenInitial = vm.getGithubToken(),
+                        hfTokenInitial = vm.getHuggingFaceToken(),
+                        autoCheckOta = autoCheckOta,
                         otaStatus = otaStatus,
+                        otaPermissions = otaPermissions,
                         crashes = crashes,
                         localLlmState = localLlmState,
                         localModelCatalog = vm.getLocalModelCatalog(),
@@ -512,6 +517,8 @@ private fun ClawOSRoot(
                         getLatestCrashText = vm::getLatestCrashText,
                         onDownloadLocalModel = vm::downloadLocalModel,
                         onCancelLocalDownload = vm::cancelLocalModelDownload,
+                        onClearPartialLocalDownloads = vm::clearPartialLocalDownloads,
+                        onSaveHfToken = vm::saveHuggingFaceToken,
                         onPickLocalModelFile = { localModelPicker.launch(arrayOf("*/*")) },
                         onReloadLocalModel = vm::reloadLocalModel,
                         onUnloadLocalModel = vm::unloadLocalModel,
@@ -519,12 +526,35 @@ private fun ClawOSRoot(
                         onAddCustomProvider = vm::addCustomProvider,
                         onDeleteCustomProvider = vm::deleteCustomProvider,
                         onUpdateProfile = vm::updateProfile,
+                        onToggleAutoCheckOta = vm::toggleAutoCheckOta,
                         onCheckOta = vm::checkOtaUpdate,
                         onDownloadOta = vm::downloadOtaUpdate,
                         onInstallOta = vm::installOtaUpdate,
                         onSaveOtaToDownloads = vm::saveOtaApkToDownloads,
                         onDeactivateAdminAndUninstall = vm::deactivateAdminAndUninstallOldApp,
-                        onTryInstallOtaApk = vm::tryInstallOtaApk,
+                        onDisableDeviceAdmin = vm::disableDeviceAdmin,
+                        onTryInstallOtaApk = { file -> vm.tryInstallOtaApk(file) },
+                        onTryInstallOtaFallbackViewer = vm::tryInstallOtaFallbackViewer,
+                        onOpenUnknownAppsSettings = {
+                            runCatching {
+                                specialSettingsLauncher.launch(container.updateManager.buildInstallUnknownAppsIntent())
+                            }
+                        },
+                        onOpenAppInfoSettings = {
+                            runCatching {
+                                specialSettingsLauncher.launch(container.updateManager.buildAppDetailsIntent())
+                            }
+                        },
+                        onOpenBatterySettings = {
+                            runCatching {
+                                specialSettingsLauncher.launch(container.updateManager.buildBatteryOptimizationIntent())
+                            }
+                        },
+                        onOpenNotificationSettings = {
+                            runCatching {
+                                specialSettingsLauncher.launch(container.updateManager.buildNotificationSettingsIntent())
+                            }
+                        },
                         onClearCrashes = vm::clearCrashes
                     )
                 }

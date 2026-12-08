@@ -44,6 +44,7 @@ class ClawNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val notif = sbn?.notification ?: return
         val pkg = sbn.packageName.orEmpty()
+        if (pkg == packageName) return
         val extras = notif.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()

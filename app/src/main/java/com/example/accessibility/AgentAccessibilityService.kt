@@ -565,12 +565,15 @@ class AgentAccessibilityService : AccessibilityService() {
     private fun findMatchingNodes(
         node: AccessibilityNodeInfo,
         out: MutableList<AccessibilityNodeInfo>,
+        depth: Int = 0,
         predicate: (AccessibilityNodeInfo) -> Boolean
     ) {
+        if (depth > 18 || out.size >= 40) return
         if (predicate(node)) out.add(node)
         for (i in 0 until node.childCount) {
+            if (out.size >= 40) break
             val child = node.getChild(i) ?: continue
-            findMatchingNodes(child, out, predicate)
+            findMatchingNodes(child, out, depth + 1, predicate)
         }
     }
 

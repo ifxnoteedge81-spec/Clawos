@@ -3,8 +3,10 @@ package com.example.ai
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.provider.AlarmClock
 import android.provider.Settings
 import com.example.accessibility.AgentAccessibilityService
 import com.example.accessibility.UiActionStep
@@ -202,6 +204,86 @@ class DeviceActionEngine(private val context: Context) {
                 trimmed.contains("পপআপ বন্ধ") || trimmed.contains("অ্যাড কাটো") -> {
                 val count = acc?.dismissPopupsHumanLike() ?: 0
                 return "স্ক্রিনের ${count}টি পপআপ সরানো হয়েছে।" to "Dismissed $count popups"
+            }
+            lower.contains("open notification") || lower.contains("show notification") ||
+                trimmed.contains("নোটিফিকেশন দেখাও") || trimmed.contains("নোটিফিকেশন নামাও") -> {
+                val ok = acc?.performNavigationAction("notifications") ?: false
+                return (if (ok) "নোটিফিকেশন প্যানেল নামানো হয়েছে।" else "Accessibility চালু করুন।") to "Notifications shade"
+            }
+            lower.contains("quick settings") || trimmed.contains("কুইক সেটিংস") -> {
+                val ok = acc?.performNavigationAction("quick_settings") ?: false
+                return (if (ok) "কুইক সেটিংস খোলা হয়েছে।" else "Accessibility চালু করুন।") to "Quick settings"
+            }
+            lower == "lock screen" || lower == "lock phone" || trimmed.contains("স্ক্রিন লক করো") || trimmed.contains("ফোন লক করো") -> {
+                val ok = acc?.performNavigationAction("lock_screen") ?: false
+                return (if (ok) "ফোনের স্ক্রিন লক করা হয়েছে।" else "স্ক্রিন লক করতে Accessibility চালু করুন।") to "Lock screen"
+            }
+        }
+
+        // 3b. Instant Hardware Volume Controls
+        val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audioMgr != null) {
+            when {
+                lower.contains("volume up") || lower.contains("increase volume") ||
+                    trimmed.contains("ভলিউম বাড়াও") || trimmed.contains("ভলিউম বাড়ান") ||
+                    trimmed.contains("সাউন্ড বাড়াও") || trimmed.contains("আওয়াজ বাড়াও") -> {
+                    audioMgr.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    return "মিডিয়া ভলিউম বাড়ানো হয়েছে, বস।" to "Volume Up"
+                }
+                lower.contains("volume down") || lower.contains("decrease volume") ||
+                    trimmed.contains("ভলিউম কমাও") || trimmed.contains("ভলিউম কমান") ||
+                    trimmed.contains("সাউন্ড কমাও") || trimmed.contains("আওয়াজ কমাও") -> {
+                    audioMgr.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    return "মিডিয়া ভলিউম কমানো হয়েছে, বস।" to "Volume Down"
+                }
+                lower == "mute" || lower.contains("mute volume") || lower.contains("mute media") ||
+                    trimmed.contains("সাউন্ড মিউট") || trimmed.contains("ভলিউম মিউট") -> {
+                    audioMgr.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    return "মিডিয়া সাউন্ড মিউট করা হয়েছে।" to "Volume Mute"
+                }
+                lower == "unmute" || lower.contains("unmute volume") ||
+                    trimmed.contains("আনমিউট করো") || trimmed.contains("সাউন্ড চালু করো") -> {
+                    audioMgr.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                    return "সাউন্ড আনমিউট করা হয়েছে।" to "Volume Unmute"
+                }
+            }
+        }
+
+        // 3c. Quick Timer (e.g. "set timer 5 minutes" / "5 মিনিটের টাইমার")
+        val timerMatch = Regex("""(?:set timer(?: for)?|timer)\s*(\d{1,3})\s*(sec|second|seconds|min|minute|minutes|m|s)?""", RegexOption.IGNORE_CASE).find(trimmed)
+            ?: Regex("""(\d{1,3})\s*(?:মিনিট|মিনিটের|সেকেন্ড|সেকেন্ডের)\s*টাইমার""").find(trimmed)
+        if (timerMatch != null) {
+            val amount = timerMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 3600) ?: 60
+            val unit = timerMatch.groupValues.getOrNull(2).orEmpty().lowercase()
+            val isSeconds = unit.startsWith("s") || trimmed.contains("সেকেন্ড")
+            val seconds = if (isSeconds) amount else amount * 60
+            val timerIntent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(timerIntent) }.isSuccess) {
+                return "${if (isSeconds) "$amount সেকেন্ডের" else "$amount মিনিটের"} টাইমার সেট করা হয়েছে!" to "Timer ${seconds}s"
+            }
+        }
+
+        // 3d. Direct Google / Web Search
+        if (lower.startsWith("google ") || lower.startsWith("search google for ") ||
+            trimmed.startsWith("গুগলে খোঁজো ") || trimmed.startsWith("গুগল করো ")
+        ) {
+            val q = trimmed
+                .removePrefix("google ").removePrefix("Google ")
+                .removePrefix("search google for ").removePrefix("Search google for ")
+                .removePrefix("গুগলে খোঁজো ").removePrefix("গুগল করো ")
+                .trim()
+            if (q.isNotBlank()) {
+                val searchIntent = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://www.google.com/search?q=${Uri.encode(q)}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (runCatching { context.startActivity(searchIntent) }.isSuccess) {
+                    return "গুগলে '$q' সার্চ করছি, বস!" to "Google search: $q"
+                }
             }
         }
 

@@ -1,18 +1,28 @@
 package com.example.ota
 
+import android.Manifest
+import android.app.PendingIntent
+import android.app.admin.DevicePolicyManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.core.VaultManager
+import com.example.security.AntiTheftAdminReceiver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +38,13 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+data class OtaPermissionsSnapshot(
+    val canInstallUnknownApps: Boolean = false,
+    val isBatteryExempt: Boolean = false,
+    val canPostNotifications: Boolean = true,
+    val isDeviceAdminActive: Boolean = false
+)
+
 sealed class OtaStatus {
     data object Idle : OtaStatus()
     data object Checking : OtaStatus()
@@ -40,12 +57,13 @@ sealed class OtaStatus {
     ) : OtaStatus()
     data class Downloading(val progressPercent: Int) : OtaStatus()
     data class ReadyToInstall(val apkFile: File, val remoteVersion: String) : OtaStatus()
+    data class Installing(val apkFile: File, val remoteVersion: String, val message: String) : OtaStatus()
     data class SignatureMismatch(
         val apkFile: File,
         val remoteVersion: String,
         val reason: String
     ) : OtaStatus()
-    data class Error(val message: String) : OtaStatus()
+    data class Error(val message: String, val apkFile: File? = null) : OtaStatus()
 }
 
 class UpdateManager(
@@ -57,17 +75,110 @@ class UpdateManager(
         const val DEFAULT_GITHUB_REPO = "ifxnoteedge81-spec/Clawos"
         const val PREFERRED_APK_ASSET = "clawos-latest.apk"
         private const val MIN_VALID_APK_BYTES = 100_000L
+        private const val ACTION_OTA_INSTALL_RESULT = "com.example.ota.ACTION_OTA_INSTALL_RESULT"
     }
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 
     private val _status = MutableStateFlow<OtaStatus>(OtaStatus.Idle)
     val status: StateFlow<OtaStatus> = _status.asStateFlow()
+
+    @Volatile
+    private var pendingInstallApk: File? = null
+    @Volatile
+    private var pendingInstallVersion: String = ""
+
+    private val installResultReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_OTA_INSTALL_RESULT) return
+            val statusCode = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+            val statusMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+            val apk = pendingInstallApk
+            val ver = pendingInstallVersion
+
+            when (statusCode) {
+                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    val confirmIntent: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                    }
+                    if (confirmIntent != null) {
+                        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { context.startActivity(confirmIntent) }
+                        if (apk != null) {
+                            _status.value = OtaStatus.Installing(
+                                apkFile = apk,
+                                remoteVersion = ver,
+                                message = "Waiting for Android install confirmation prompt..."
+                            )
+                        }
+                    }
+                }
+                PackageInstaller.STATUS_SUCCESS -> {
+                    _status.value = OtaStatus.UpToDate(ver.ifBlank { BuildConfig.VERSION_NAME })
+                }
+                PackageInstaller.STATUS_FAILURE_CONFLICT -> {
+                    if (apk != null) {
+                        _status.value = OtaStatus.SignatureMismatch(
+                            apkFile = apk,
+                            remoteVersion = ver,
+                            reason = "Android blocked overwriting the old ClawOS because its signing key differs ($statusMessage). Save the APK below, tap Uninstall Old App, then install the saved APK."
+                        )
+                    } else {
+                        _status.value = OtaStatus.Error("Update blocked by signature conflict: $statusMessage")
+                    }
+                }
+                PackageInstaller.STATUS_FAILURE_BLOCKED -> {
+                    _status.value = OtaStatus.Error(
+                        message = "Install blocked by Android ($statusMessage). Grant 'Install Unknown Apps' & check App Info -> Allow Restricted Settings below, or use Fallback System Installer.",
+                        apkFile = apk
+                    )
+                }
+                PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                    if (apk != null) {
+                        _status.value = OtaStatus.ReadyToInstall(apk, ver)
+                    }
+                }
+                else -> {
+                    _status.value = OtaStatus.Error(
+                        message = "Android installer error ($statusCode): ${statusMessage.ifBlank { "Use Fallback Installer or Save APK to Downloads." }}",
+                        apkFile = apk
+                    )
+                }
+            }
+        }
+    }
+
+    init {
+        val filter = IntentFilter(ACTION_OTA_INSTALL_RESULT)
+        ContextCompat.registerReceiver(context, installResultReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    fun getPermissionsSnapshot(): OtaPermissionsSnapshot {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager
+        val adminComponent = ComponentName(context, AntiTheftAdminReceiver::class.java)
+        val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        return OtaPermissionsSnapshot(
+            canInstallUnknownApps = canRequestPackageInstalls(),
+            isBatteryExempt = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false,
+            canPostNotifications = notifGranted,
+            isDeviceAdminActive = dpm?.isAdminActive(adminComponent) ?: false
+        )
+    }
 
     fun canRequestPackageInstalls(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -85,6 +196,20 @@ class UpdateManager(
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         } else {
             Intent(Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun buildBatteryOptimizationIntent(): Intent {
+        return Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    fun buildNotificationSettingsIntent(): Intent {
+        return Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }
 
@@ -248,14 +373,18 @@ class UpdateManager(
                     val total = body.contentLength().takeIf { it > 0 } ?: update.assetSizeBytes.coerceAtLeast(1L)
                     body.byteStream().use { input ->
                         FileOutputStream(outFile).use { output ->
-                            val buf = ByteArray(8192)
+                            val buf = ByteArray(16 * 1024)
                             var copied = 0L
+                            var lastPct = -1
                             var read = input.read(buf)
                             while (read != -1) {
                                 output.write(buf, 0, read)
                                 copied += read
                                 val pct = ((copied * 100L) / total).toInt().coerceIn(0, 100)
-                                _status.value = OtaStatus.Downloading(pct)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    _status.value = OtaStatus.Downloading(pct)
+                                }
                                 read = input.read(buf)
                             }
                             output.flush()
@@ -304,7 +433,7 @@ class UpdateManager(
             return OtaStatus.SignatureMismatch(
                 apkFile = apkFile,
                 remoteVersion = remoteVersion,
-                reason = "This new build uses a different signing certificate than your currently installed ClawOS. Android blocks overwriting across keys — save the APK to Downloads, tap Uninstall Old App, and install the new APK."
+                reason = "This new build uses a different signing certificate than your currently installed ClawOS. Android blocks overwriting across different keys — tap Save APK, then Uninstall Old App, and install the new APK from Downloads."
             )
         }
 
@@ -389,7 +518,58 @@ class UpdateManager(
             }
         }
 
-    fun launchInPlaceInstaller(apkFile: File): Result<Unit> = runCatching {
+    /**
+     * Installs via Android PackageInstaller Session API for clear conflict/block status callbacks,
+     * with automatic fallback or explicit ACTION_VIEW support.
+     */
+    fun launchInPlaceInstaller(apkFile: File, remoteVersion: String = ""): Result<Unit> = runCatching {
+        if (!canRequestPackageInstalls()) {
+            context.startActivity(buildInstallUnknownAppsIntent())
+            error("Please enable 'Install unknown apps' for ClawOS in the opened screen, then tap Install again.")
+        }
+        require(apkFile.exists()) { "APK file missing. Please download the update again." }
+
+        pendingInstallApk = apkFile
+        pendingInstallVersion = remoteVersion.ifBlank { BuildConfig.VERSION_NAME }
+        _status.value = OtaStatus.Installing(
+            apkFile = apkFile,
+            remoteVersion = pendingInstallVersion,
+            message = "Preparing Android PackageInstaller session..."
+        )
+
+        val packageInstaller = context.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(context.packageName)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+        }
+
+        val sessionId = packageInstaller.createSession(params)
+        packageInstaller.openSession(sessionId).use { session ->
+            session.openWrite("clawos_ota_package", 0, apkFile.length()).use { out ->
+                FileInputStream(apkFile).use { input ->
+                    input.copyTo(out)
+                }
+                session.fsync(out)
+            }
+            val callbackIntent = Intent(ACTION_OTA_INSTALL_RESULT).apply {
+                setPackage(context.packageName)
+            }
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, piFlags)
+            session.commit(pendingIntent.intentSender)
+        }
+    }.onFailure {
+        // Fallback to standard system package viewer if OEM blocks PackageInstaller session creation
+        launchSystemPackageViewer(apkFile)
+    }
+
+    fun launchSystemPackageViewer(apkFile: File): Result<Unit> = runCatching {
         if (!canRequestPackageInstalls()) {
             context.startActivity(buildInstallUnknownAppsIntent())
             error("Please allow 'Install unknown apps' for ClawOS and retry.")
@@ -408,8 +588,10 @@ class UpdateManager(
     }
 
     private fun isRemoteNewer(remote: String, local: String): Boolean {
-        val rParts = remote.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val lParts = local.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val rClean = remote.substringBefore("-").substringBefore("+").trim()
+        val lClean = local.substringBefore("-").substringBefore("+").trim()
+        val rParts = rClean.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val lParts = lClean.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
         val maxLen = maxOf(rParts.size, lParts.size)
         for (i in 0 until maxLen) {
             val r = rParts.getOrElse(i) { 0 }
@@ -418,5 +600,9 @@ class UpdateManager(
             if (r < l) return false
         }
         return false
+    }
+
+    fun release() {
+        runCatching { context.unregisterReceiver(installResultReceiver) }
     }
 }

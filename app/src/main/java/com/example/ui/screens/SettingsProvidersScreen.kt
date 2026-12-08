@@ -19,18 +19,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -60,6 +65,7 @@ import com.example.core.CrashRecord
 import com.example.core.OwnerVaultProfile
 import com.example.core.ProviderProtocol
 import com.example.core.ProviderTier
+import com.example.ota.OtaPermissionsSnapshot
 import com.example.ota.OtaStatus
 import com.example.ui.theme.AmberSecondary
 import com.example.ui.theme.CrimsonError
@@ -73,7 +79,10 @@ fun SettingsProvidersScreen(
     providers: List<AIProviderConfig>,
     profile: OwnerVaultProfile,
     githubTokenInitial: String,
+    hfTokenInitial: String,
+    autoCheckOta: Boolean,
     otaStatus: OtaStatus,
+    otaPermissions: OtaPermissionsSnapshot,
     crashes: List<CrashRecord>,
     localLlmState: LocalLlmState,
     localModelCatalog: List<LocalLlmModelSpec>,
@@ -81,6 +90,8 @@ fun SettingsProvidersScreen(
     getLatestCrashText: () -> String,
     onDownloadLocalModel: (LocalLlmModelSpec) -> Unit,
     onCancelLocalDownload: () -> Unit,
+    onClearPartialLocalDownloads: () -> Unit,
+    onSaveHfToken: (String) -> Unit,
     onPickLocalModelFile: () -> Unit,
     onReloadLocalModel: () -> Unit,
     onUnloadLocalModel: (Boolean) -> Unit,
@@ -88,12 +99,19 @@ fun SettingsProvidersScreen(
     onAddCustomProvider: (String, String, String, ProviderTier, String) -> Unit,
     onDeleteCustomProvider: (String) -> Unit,
     onUpdateProfile: (OwnerVaultProfile, String?) -> Unit,
+    onToggleAutoCheckOta: (Boolean) -> Unit,
     onCheckOta: () -> Unit,
     onDownloadOta: (OtaStatus.UpdateAvailable) -> Unit,
     onInstallOta: (OtaStatus.ReadyToInstall) -> Unit,
     onSaveOtaToDownloads: (File, String) -> Unit,
     onDeactivateAdminAndUninstall: () -> Unit,
+    onDisableDeviceAdmin: () -> Unit,
     onTryInstallOtaApk: (File) -> Unit,
+    onTryInstallOtaFallbackViewer: (File) -> Unit,
+    onOpenUnknownAppsSettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onClearCrashes: () -> Unit
 ) {
     val context = LocalContext.current
@@ -109,6 +127,7 @@ fun SettingsProvidersScreen(
     var dailyBudgetText by remember(profile) { mutableStateOf(profile.dailyTokenBudget.toString()) }
     var githubRepo by remember(profile) { mutableStateOf(profile.githubRepo) }
     var githubToken by remember(githubTokenInitial) { mutableStateOf(githubTokenInitial) }
+    var hfToken by remember(hfTokenInitial) { mutableStateOf(hfTokenInitial) }
     var mobileGuard by remember(profile) { mutableStateOf(profile.mobileDataGuardEnabled) }
     var forcedOffline by remember(profile) { mutableStateOf(profile.offlineModeForced) }
 
@@ -195,6 +214,33 @@ fun SettingsProvidersScreen(
                         color = if (localLlmState.modelReady) EmeraldSuccess else MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
+                    if (localLlmState.freeStorageGb > 0f) {
+                        Text(
+                            text = "Free storage: ${String.format("%.1f", localLlmState.freeStorageGb)} GB • Resumable HTTP Range + auto-retry active",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = MonoFontFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    if (localLlmState.hasPartialDownload && !localLlmState.isDownloading) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = localLlmState.partialFileSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onClearPartialLocalDownloads) {
+                                Text("Clear Partial", color = CrimsonError)
+                            }
+                        }
+                    }
+
                     if (localLlmState.isDownloading) {
                         val prog = (localLlmState.downloadProgressPercent / 100f).coerceIn(0f, 1f)
                         if (localLlmState.totalMb > 0L) {
@@ -206,7 +252,7 @@ fun SettingsProvidersScreen(
                             onClick = onCancelLocalDownload,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Cancel Download")
+                            Text("Pause / Save Progress")
                         }
                     } else if (localLlmState.isLoading) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -221,6 +267,7 @@ fun SettingsProvidersScreen(
                     }
 
                     localModelCatalog.forEach { spec ->
+                        val badge = if (spec.isGated) "HF Token" else "Open"
                         Button(
                             onClick = { onDownloadLocalModel(spec) },
                             enabled = !localLlmState.isDownloading && !localLlmState.isLoading,
@@ -230,7 +277,25 @@ fun SettingsProvidersScreen(
                         ) {
                             Icon(Icons.Default.Download, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Get ${spec.displayName} (${spec.parameterLabel}, ${spec.approxSizeLabel})")
+                            Text("[$badge] ${spec.displayName} (${spec.approxSizeLabel})")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = hfToken,
+                            onValueChange = { hfToken = it },
+                            label = { Text("HuggingFace Token (only needed for Gemma)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(onClick = { onSaveHfToken(hfToken) }) {
+                            Text("Save")
                         }
                     }
 
@@ -307,11 +372,20 @@ fun SettingsProvidersScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Auto-Check GitHub OTA on Launch")
+                        Switch(checked = autoCheckOta, onCheckedChange = onToggleAutoCheckOta)
+                    }
+
                     when (otaStatus) {
                         is OtaStatus.Idle -> Unit
                         is OtaStatus.Checking -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         is OtaStatus.UpToDate -> Text(
-                            text = "Up to date (${otaStatus.currentVersion}).",
+                            text = "Up to date (v${otaStatus.currentVersion}).",
                             color = EmeraldSuccess,
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -334,17 +408,33 @@ fun SettingsProvidersScreen(
                             )
                         }
                         is OtaStatus.ReadyToInstall -> {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { onInstallOta(otaStatus) }) {
-                                    Text("Install v${otaStatus.remoteVersion} In-Place")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        onSaveOtaToDownloads(otaStatus.apkFile, otaStatus.remoteVersion)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { onInstallOta(otaStatus) }) {
+                                        Text("Install v${otaStatus.remoteVersion}")
                                     }
-                                ) {
-                                    Text("Save APK")
+                                    OutlinedButton(
+                                        onClick = {
+                                            onSaveOtaToDownloads(otaStatus.apkFile, otaStatus.remoteVersion)
+                                        }
+                                    ) {
+                                        Text("Save APK")
+                                    }
                                 }
+                                TextButton(onClick = { onTryInstallOtaFallbackViewer(otaStatus.apkFile) }) {
+                                    Text("Fallback System Package Installer")
+                                }
+                            }
+                        }
+                        is OtaStatus.Installing -> {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Text(
+                                text = otaStatus.message,
+                                color = CyanPrimary,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            TextButton(onClick = { onTryInstallOtaFallbackViewer(otaStatus.apkFile) }) {
+                                Text("Open System Installer Manually")
                             }
                         }
                         is OtaStatus.SignatureMismatch -> {
@@ -365,18 +455,31 @@ fun SettingsProvidersScreen(
                                 onClick = onDeactivateAdminAndUninstall,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("2. Turn Off Admin & Uninstall Old App")
+                                Text("2. Disable Admin & Uninstall Old App")
                             }
                             TextButton(onClick = { onTryInstallOtaApk(otaStatus.apkFile) }) {
                                 Text("Try Install Anyway")
                             }
                         }
-                        is OtaStatus.Error -> Text(
-                            text = otaStatus.message,
-                            color = CrimsonError,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                        is OtaStatus.Error -> {
+                            Text(
+                                text = otaStatus.message,
+                                color = CrimsonError,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            otaStatus.apkFile?.let { file ->
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = { onTryInstallOtaFallbackViewer(file) }) {
+                                        Text("System Installer")
+                                    }
+                                    OutlinedButton(onClick = { onSaveOtaToDownloads(file, "latest") }) {
+                                        Text("Save APK")
+                                    }
+                                }
+                            }
+                        }
                     }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
@@ -399,6 +502,73 @@ fun SettingsProvidersScreen(
                             modifier = Modifier.testTag("check_ota_button")
                         ) {
                             Text("Check OTA Update")
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                    Text(
+                        text = "ANDROID UPDATE PERMISSIONS & UNBLOCK SETTINGS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanPrimary
+                    )
+                    Text(
+                        text = "Android আপডেট ব্লক করলে নিচের পারমিশনগুলো সরাসরি চালু করুন (Android 13+ এ App Info → ⋮ → Allow restricted settings দিন):",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OtaPermissionRow(
+                        title = "Install Unknown Apps",
+                        granted = otaPermissions.canInstallUnknownApps,
+                        buttonLabel = if (otaPermissions.canInstallUnknownApps) "Allowed" else "Allow Now",
+                        onClick = onOpenUnknownAppsSettings,
+                        testTag = "ota_perm_unknown_apps"
+                    )
+                    OtaPermissionRow(
+                        title = "App Info / Restricted Settings",
+                        granted = true,
+                        neutralLabel = "OPEN SETTINGS",
+                        buttonLabel = "App Info",
+                        onClick = onOpenAppInfoSettings,
+                        testTag = "ota_perm_app_info"
+                    )
+                    OtaPermissionRow(
+                        title = "Battery Optimization Unrestricted",
+                        granted = otaPermissions.isBatteryExempt,
+                        buttonLabel = if (otaPermissions.isBatteryExempt) "Exempt" else "Allow",
+                        onClick = onOpenBatterySettings,
+                        testTag = "ota_perm_battery"
+                    )
+                    OtaPermissionRow(
+                        title = "Notifications (OTA Progress)",
+                        granted = otaPermissions.canPostNotifications,
+                        buttonLabel = if (otaPermissions.canPostNotifications) "On" else "Enable",
+                        onClick = onOpenNotificationSettings,
+                        testTag = "ota_perm_notif"
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (otaPermissions.isDeviceAdminActive) {
+                            OutlinedButton(
+                                onClick = onDisableDeviceAdmin,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.AdminPanelSettings, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Turn Off Admin")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onDeactivateAdminAndUninstall,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Security, contentDescription = null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Clean Uninstall")
                         }
                     }
                 }
@@ -848,5 +1018,41 @@ fun SettingsProvidersScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun OtaPermissionRow(
+    title: String,
+    granted: Boolean,
+    buttonLabel: String,
+    neutralLabel: String? = null,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Warning,
+            contentDescription = null,
+            tint = if (granted) EmeraldSuccess else AmberSecondary
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                text = neutralLabel ?: if (granted) "GRANTED" else "NEEDED (TAP BUTTON)",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (granted) EmeraldSuccess else AmberSecondary
+            )
+        }
+        OutlinedButton(
+            onClick = onClick,
+            modifier = Modifier.testTag(testTag)
+        ) {
+            Text(buttonLabel)
+        }
     }
 }

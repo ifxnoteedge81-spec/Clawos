@@ -39,6 +39,7 @@ import com.example.browser.WebAgentState
 import com.example.comms.CallOrchestratorState
 import com.example.comms.ClawNotificationListenerService
 import com.example.comms.VoipConfig
+import com.example.ota.OtaPermissionsSnapshot
 import com.example.ota.OtaStatus
 import com.example.security.AntiTheftState
 import com.example.sensors.DeviceHealthSnapshot
@@ -133,6 +134,12 @@ class MainViewModel(
     private val _permissionChecklist = MutableStateFlow<List<PermissionChecklistItem>>(emptyList())
     val permissionChecklist: StateFlow<List<PermissionChecklistItem>> = _permissionChecklist.asStateFlow()
 
+    private val _otaPermissions = MutableStateFlow(container.updateManager.getPermissionsSnapshot())
+    val otaPermissions: StateFlow<OtaPermissionsSnapshot> = _otaPermissions.asStateFlow()
+
+    private val _autoCheckOta = MutableStateFlow(container.vaultManager.isAutoCheckOtaEnabled())
+    val autoCheckOta: StateFlow<Boolean> = _autoCheckOta.asStateFlow()
+
     private val _restrictedGuideAck = MutableStateFlow(container.vaultManager.isRestrictedSettingsAcknowledged())
     val restrictedGuideAck: StateFlow<Boolean> = _restrictedGuideAck.asStateFlow()
 
@@ -144,6 +151,14 @@ class MainViewModel(
         container.voiceEngine.setOnRecognizedCommandListener { spoken, isContinuousVoice ->
             handleSpokenCommand(spoken, isContinuousVoice)
         }
+        if (container.vaultManager.isAutoCheckOtaEnabled() &&
+            container.aiRouterManager.getNetworkStatus().isOnline &&
+            container.updateManager.status.value is OtaStatus.Idle
+        ) {
+            viewModelScope.launch {
+                container.updateManager.checkForUpdate()
+            }
+        }
     }
 
     fun startSensors() = container.sensorHealthManager.startMonitoring()
@@ -153,6 +168,8 @@ class MainViewModel(
         container.sensorHealthManager.refreshSystemSnapshot()
         _networkStatus.value = container.aiRouterManager.getNetworkStatus()
         _permissionChecklist.value = buildChecklist()
+        _otaPermissions.value = container.updateManager.getPermissionsSnapshot()
+        container.localLlmEngine.refreshStorageAndPartialState()
         if (hasMicPermission() && container.vaultManager.isHandsFreeWakeEnabled() &&
             !AgentForegroundService.status.value.isRunning
         ) {
@@ -412,9 +429,15 @@ class MainViewModel(
     fun getLocalModelCatalog(): List<LocalLlmModelSpec> = container.localLlmEngine.getModelCatalog()
     fun downloadLocalModel(spec: LocalLlmModelSpec) = container.localLlmEngine.downloadModel(spec)
     fun cancelLocalModelDownload() = container.localLlmEngine.cancelDownload()
+    fun clearPartialLocalDownloads() = container.localLlmEngine.clearPartialDownloads()
     fun importLocalModel(uri: Uri) = container.localLlmEngine.importModelFromUri(uri)
     fun reloadLocalModel() = container.localLlmEngine.loadSavedOrDetectedModel()
     fun unloadLocalModel(deleteFile: Boolean) = container.localLlmEngine.unloadModel(deleteFile)
+    fun getHuggingFaceToken(): String = container.vaultManager.getHuggingFaceToken()
+    fun saveHuggingFaceToken(token: String) {
+        container.vaultManager.setHuggingFaceToken(token)
+        _statusBanner.value = if (token.isBlank()) "Cleared HuggingFace token." else "Saved HuggingFace token securely."
+    }
 
     fun upsertProvider(config: AIProviderConfig, apiKey: String?) {
         container.vaultManager.upsertProvider(config, apiKey)
@@ -468,6 +491,11 @@ class MainViewModel(
         _xosGuideAck.value = ack
     }
 
+    fun toggleAutoCheckOta(enabled: Boolean) {
+        container.vaultManager.setAutoCheckOtaEnabled(enabled)
+        _autoCheckOta.value = enabled
+    }
+
     fun checkOtaUpdate() {
         viewModelScope.launch {
             container.updateManager.checkForUpdate()
@@ -481,11 +509,16 @@ class MainViewModel(
     }
 
     fun installOtaUpdate(ready: OtaStatus.ReadyToInstall) {
-        tryInstallOtaApk(ready.apkFile)
+        tryInstallOtaApk(ready.apkFile, ready.remoteVersion)
     }
 
-    fun tryInstallOtaApk(apkFile: File) {
-        container.updateManager.launchInPlaceInstaller(apkFile)
+    fun tryInstallOtaApk(apkFile: File, remoteVersion: String = "") {
+        container.updateManager.launchInPlaceInstaller(apkFile, remoteVersion)
+            .onFailure { _statusBanner.value = it.message }
+    }
+
+    fun tryInstallOtaFallbackViewer(apkFile: File) {
+        container.updateManager.launchSystemPackageViewer(apkFile)
             .onFailure { _statusBanner.value = it.message }
     }
 
@@ -504,6 +537,7 @@ class MainViewModel(
     fun deactivateAdminAndUninstallOldApp() {
         container.deviceAdminController.deactivateAdmin()
         refreshAntiTheftState()
+        _otaPermissions.value = container.updateManager.getPermissionsSnapshot()
         val launched = runCatching {
             context.startActivity(container.updateManager.buildUninstallSelfIntent())
         }.isSuccess
@@ -515,6 +549,7 @@ class MainViewModel(
     fun disableDeviceAdmin() {
         val removed = container.deviceAdminController.deactivateAdmin()
         refreshAntiTheftState()
+        _otaPermissions.value = container.updateManager.getPermissionsSnapshot()
         _statusBanner.value = if (removed) {
             "Device Admin deactivated. ClawOS can now be uninstalled cleanly if needed."
         } else {

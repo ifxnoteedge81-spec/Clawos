@@ -100,8 +100,8 @@ class AIRouterManager(
 
     companion object {
         private const val TAG = "AIRouterManager"
-        private const val PRIMARY_TIMEOUT_MS = 7_000L
-        private const val FALLBACK_TIMEOUT_MS = 12_000L
+        private const val PRIMARY_TIMEOUT_MS = 20_000L
+        private const val FALLBACK_TIMEOUT_MS = 30_000L
         private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
@@ -1047,7 +1047,6 @@ class AIRouterManager(
             provider.modelName,
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
-            "gemini-3.5-flash-lite",
             "gemini-2.0-flash"
         ).map { it.trim() }.filter { it.isNotBlank() }.distinct()
 
@@ -1071,30 +1070,51 @@ class AIRouterManager(
                 .post(payload.toString().toRequestBody(jsonMediaType))
                 .build()
 
-            client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    errors.add("$modelId -> HTTP ${resp.code}")
-                    if (resp.code in listOf(404, 429, 500, 502, 503, 504)) {
-                        return@use
+            for (attempt in 0..1) {
+                var retrySameModel = false
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val apiMsg = extractJsonErrorMessage(raw)
+                        if (resp.code in listOf(429, 503) && attempt == 0) {
+                            retrySameModel = true
+                            return@use
+                        }
+                        errors.add("$modelId -> HTTP ${resp.code}${if (apiMsg.isNotBlank()) " ($apiMsg)" else ""}")
+                        if (resp.code in listOf(404, 429, 500, 502, 503, 504)) {
+                            return@use
+                        }
+                        error("HTTP ${resp.code}: ${apiMsg.ifBlank { raw.take(180) }}")
                     }
-                    error("HTTP ${resp.code}: ${raw.take(200)}")
+                    val json = JSONObject(raw)
+                    val candidates = json.optJSONArray("candidates") ?: error("Empty Gemini candidates")
+                    val first = candidates.getJSONObject(0)
+                    val parts = first.getJSONObject("content").getJSONArray("parts")
+                    val sb = StringBuilder()
+                    for (i in 0 until parts.length()) {
+                        val part = parts.getJSONObject(i)
+                        if (part.has("text")) sb.append(part.getString("text"))
+                    }
+                    val text = sb.toString().trim()
+                    if (text.isBlank()) error("Blank Gemini response")
+                    return text
                 }
-                val json = JSONObject(raw)
-                val candidates = json.optJSONArray("candidates") ?: error("Empty Gemini candidates")
-                val first = candidates.getJSONObject(0)
-                val parts = first.getJSONObject("content").getJSONArray("parts")
-                val sb = StringBuilder()
-                for (i in 0 until parts.length()) {
-                    val part = parts.getJSONObject(i)
-                    if (part.has("text")) sb.append(part.getString("text"))
+                if (retrySameModel) {
+                    runCatching { Thread.sleep(750L) }
+                } else {
+                    break
                 }
-                val text = sb.toString().trim()
-                if (text.isBlank()) error("Blank Gemini response")
-                return text
             }
         }
-        error("Gemini models busy (${errors.joinToString(", ")})")
+        error("Gemini models busy (${errors.joinToString("; ")})")
+    }
+
+    private fun extractJsonErrorMessage(raw: String): String {
+        return runCatching {
+            val obj = JSONObject(raw)
+            val errObj = obj.optJSONObject("error")
+            errObj?.optString("message").orEmpty().ifBlank { obj.optString("message") }
+        }.getOrDefault("").take(140)
     }
 
     private fun callOpenAICompat(

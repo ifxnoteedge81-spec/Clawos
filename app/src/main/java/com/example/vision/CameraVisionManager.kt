@@ -379,10 +379,13 @@ class CameraVisionManager(
             val b64Frame = withContext(Dispatchers.IO) {
                 runCatching {
                     val retriever = MediaMetadataRetriever()
-                    retriever.setDataSource(context, videoUri)
-                    val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                        ?: retriever.frameAtTime
-                    retriever.release()
+                    val frame = try {
+                        retriever.setDataSource(context, videoUri)
+                        retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: retriever.frameAtTime
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
                     if (frame != null) {
                         val scaled = Bitmap.createScaledBitmap(frame, 640, (frame.height * 640 / frame.width.coerceAtLeast(1)).coerceAtLeast(360), true)
                         val baos = ByteArrayOutputStream()
